@@ -35,6 +35,7 @@ function main(Argc: Int32; Argv: Pointer): Int32; external name 'main';
 procedure _RunAtExitAndExit(Code: Int32); external name '_RunAtExitAndExit';
 function _ExcGetTop: Pointer; external name '_ExcGetTop';
 function _HasAccessViolationHook: Int32; external name '_HasAccessViolationHook';
+function _TryEnterHwFault: Int32; external name '_TryEnterHwFault';
 procedure _Raise_AccessViolation(ACode: UInt32; AAddr: UInt64);
   external name '_Raise_AccessViolation';
 function _sys_write(Fd: Int32; Buf: Pointer; Count: Int64): Int64;
@@ -139,23 +140,28 @@ begin
   Base := UInt64(ImageBase());
   InImage := (Addr >= Base) and (Addr < Base + ImageSize());
 
-  if ((Code = $C0000005) or (Code = $C0000094)) and
-     (Ctx <> nil) and
-     (_ExcGetTop() <> nil) and
-     (_HasAccessViolationHook() <> 0) and
-     (InImage or (Addr = 0)) then
-  begin
-    if Addr <> 0 then
-    begin
-      OldRip := PUInt64(Ctx + $F8)^;
-      NewRsp := ((PUInt64(Ctx + $98)^ - 16) and (not UInt64(15))) - 8;
-      PUInt64(Pointer(NewRsp))^ := OldRip;
-      PUInt64(Ctx + $98)^ := NewRsp;
-    end;
-    PUInt64(Ctx + $80)^ := UInt64(Code);
-    PUInt64(Ctx + $88)^ := Addr;
-    PUInt64(Ctx + $F8)^ := UInt64(Pointer(@_HardwareFaultTrampoline));
-    Exit(EXCEPTION_CONTINUE_EXECUTION);
+  case Code of
+    $C0000005, $C0000094, $C0000095, $C000008C, $C000001D,
+    $C000008D, $C000008E, $C000008F, $C0000090,
+    $C0000091, $C0000092, $C0000093:
+      if (Ctx <> nil) and
+         (_ExcGetTop() <> nil) and
+         (_HasAccessViolationHook() <> 0) and
+         (InImage or (Addr = 0)) and
+         (_TryEnterHwFault() <> 0) then
+      begin
+        if Addr <> 0 then
+        begin
+          OldRip := PUInt64(Ctx + $F8)^;
+          NewRsp := ((PUInt64(Ctx + $98)^ - 16) and (not UInt64(15))) - 8;
+          PUInt64(Pointer(NewRsp))^ := OldRip;
+          PUInt64(Ctx + $98)^ := NewRsp;
+        end;
+        PUInt64(Ctx + $80)^ := UInt64(Code);
+        PUInt64(Ctx + $88)^ := Addr;
+        PUInt64(Ctx + $F8)^ := UInt64(Pointer(@_HardwareFaultTrampoline));
+        Exit(EXCEPTION_CONTINUE_EXECUTION);
+      end;
   end;
 
   if not InImage then Exit;

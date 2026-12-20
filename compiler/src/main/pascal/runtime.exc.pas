@@ -100,6 +100,8 @@ procedure _SetExceptionMessageHook(AHook: Pointer);
 procedure _SetRangeErrorHook(AHook: Pointer);
 procedure _SetAccessViolationHook(AHook: Pointer);
 function  _HasAccessViolationHook: Int32;
+function  _TryEnterHwFault: Int32;
+procedure _LeaveHwFault;
 procedure _Raise_AccessViolation(ACode: UInt32; AAddr: UInt64);
 { A dynamic-array index outside 0..High (docs/language-rationale.adoc,
   "Dynamic Array Indices Are Always Bounds-Checked"): ERangeError through
@@ -171,6 +173,7 @@ function  _AtomicXchgPtr(Ptr: Pointer; NewVal: Pointer): Pointer; external name 
 threadvar
   g_exc_top: Pointer;
   g_current_exception: Pointer;
+  g_in_hw_fault: Int32;
 
 function ExcStrEmpty: Pointer;
 var
@@ -675,6 +678,7 @@ begin
   g_unw_obj := SavedObj;
   g_unw_target := SavedTarget;
   g_current_exception := Obj;
+  g_in_hw_fault := 0;
   ExcSlot := g_exc_top + OFS_EXCEPTION;
   ExcSlot^ := Obj;
   _blaise_longjmp(g_exc_top, 1);
@@ -846,6 +850,18 @@ function _HasAccessViolationHook: Int32;
 begin
   if g_av_hook <> nil then Result := 1
   else Result := 0;
+end;
+
+function _TryEnterHwFault: Int32;
+begin
+  if g_in_hw_fault <> 0 then Exit(0);
+  g_in_hw_fault := 1;
+  Result := 1;
+end;
+
+procedure _LeaveHwFault;
+begin
+  g_in_hw_fault := 0;
 end;
 
 procedure _Raise_AccessViolation(ACode: UInt32; AAddr: UInt64);

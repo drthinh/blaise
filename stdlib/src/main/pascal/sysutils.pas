@@ -87,6 +87,18 @@ type
   EAccessViolation = class(Exception)
   end;
 
+  { Raised on integer overflow (0xC0000095) caught via Win64 VEH. }
+  EIntOverflow = class(Exception)
+  end;
+
+  { Raised on hardware floating-point exceptions (0xC000008D..0xC0000093). }
+  EMathError = class(Exception)
+  end;
+
+  { Raised on illegal instruction or other external CPU faults (0xC000001D). }
+  EExternalException = class(Exception)
+  end;
+
 { _RaiseDivByZero — raises EDivByZero('Division by zero').  The RTL's
   division-by-zero hook, installed by this unit's initialization; not
   intended for direct use.  It stays in the interface because code compiled
@@ -465,10 +477,21 @@ begin
     else
       Hex := Hex + Chr(55 + Nib);
   end;
-  if ACode = $C0000094 then
-    raise EDivByZero.Create('Integer division by zero at 0x' + Hex)
+  case ACode of
+    $C0000094:
+      raise EDivByZero.Create('Integer division by zero at 0x' + Hex);
+    $C0000095:
+      raise EIntOverflow.Create('Integer overflow at 0x' + Hex);
+    $C000008C:
+      raise ERangeError.Create('Array bounds exceeded at 0x' + Hex);
+    $C000008D, $C000008E, $C000008F, $C0000090,
+    $C0000091, $C0000092, $C0000093:
+      raise EMathError.Create('Floating-point error at 0x' + Hex);
+    $C000001D:
+      raise EExternalException.Create('Illegal instruction at 0x' + Hex);
   else
     raise EAccessViolation.Create('Access violation at address 0x' + Hex);
+  end;
 end;
 
 { The RTL's range-error hook, installed by this unit's initialization. }
