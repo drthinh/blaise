@@ -3361,8 +3361,7 @@ begin
   if (Prev <> nil) and (Prev.OwningUnit <> '') and
      not SameText(Prev.OwningUnit, ASym.OwningUnit) then
   begin
-    CurrentScope.ExtractLocal(ASym.Name);
-    FDisplacedMembers.Add(Prev);
+    FDisplacedMembers.Add(Self.GetCurrentScope().ExtractLocal(ASym.Name));
   end;
   Result := Self.Define(ASym);
   if Result then

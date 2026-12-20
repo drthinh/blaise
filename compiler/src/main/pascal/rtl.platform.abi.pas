@@ -247,7 +247,7 @@ end;
 
 function _ParamStr(Index: Int32): Pointer;
 begin
-  Result := _StringDisown(Pointer(_Plat_ParamStr(Index)));
+  Result := Pointer(_Plat_ParamStr(Index));
 end;
 
 function _FileExists(const Path: string): Int32;
@@ -267,7 +267,7 @@ end;
 
 function _ReadFile(const Path: string): Pointer;
 begin
-  Result := _StringDisown(Pointer(_Plat_ReadFile(Path)));
+  Result := Pointer(_Plat_ReadFile(Path));
 end;
 
 type
@@ -362,7 +362,7 @@ end;
 
 function _GetCurrentDir: Pointer;
 begin
-  Result := _StringDisown(Pointer(_Plat_GetCurrentDir()));
+  Result := Pointer(_Plat_GetCurrentDir());
 end;
 
 function _SetCurrentDir(const Path: string): Int32;
@@ -372,17 +372,17 @@ end;
 
 function _ListDir(const Path: string): Pointer;
 begin
-  Result := _StringDisown(Pointer(_Plat_ListDir(Path)));
+  Result := Pointer(_Plat_ListDir(Path));
 end;
 
 function _GetTempDir: Pointer;
 begin
-  Result := _StringDisown(Pointer(_Plat_GetTempDir()));
+  Result := Pointer(_Plat_GetTempDir());
 end;
 
 function _GetTempFileName(const Dir, Prefix: string): Pointer;
 begin
-  Result := _StringDisown(Pointer(_Plat_GetTempFileName(Dir, Prefix)));
+  Result := Pointer(_Plat_GetTempFileName(Dir, Prefix));
 end;
 
 function _GetProcessID: Int32;
@@ -407,7 +407,7 @@ end;
 
 function _GetEnvVar(const Name: string): Pointer;
 begin
-  Result := _StringDisown(Pointer(_Plat_GetEnvVar(Name)));
+  Result := Pointer(_Plat_GetEnvVar(Name));
 end;
 
 procedure _Sleep(Ms: Int32);
