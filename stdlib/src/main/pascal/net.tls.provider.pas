@@ -151,12 +151,6 @@ type
       after an SSL op, pump the BIOs and return True to retry, False to stop
       (fatal / EOF). }
     function DriveIo(AErr: Int): Boolean;
-  protected
-    FFd: Int;          { transport socket fd, unretained }
-    FClosed: Boolean;
-    FServer: Boolean;
-    FIoTimeoutMs: Int64;
-    constructor CreateBase(AFd: Int; AIsServer: Boolean);
   public
     { Wrap an SSL object (already created + configured by the context) around
       the transport fd.  Creates the two memory BIOs and attaches them. }
