@@ -593,6 +593,18 @@ begin
     far from zero, it never reaches 1, and only the swap that left 1 frees
     the block.  Every other release is a plain decrement, retried when the
     count moved under it. }
+  {$IFDEF WINDOWS}
+  if GArcMultiThreaded = 0 then
+  begin
+    OldRC := RC^;
+    if OldRC = 1 then
+      RC^ := CLASS_DYING
+    else
+      RC^ := OldRC - 1;
+  end
+  else
+  begin
+  {$ENDIF}
   OldRC := RC^;
   repeat
     if OldRC = 1 then
@@ -603,6 +615,9 @@ begin
     if Seen = OldRC then Break;
     OldRC := Seen;
   until False;
+  {$IFDEF WINDOWS}
+  end;
+  {$ENDIF}
   if OldRC = 1 then
   begin
     if GLTEnabled then

@@ -631,6 +631,31 @@ begin
   PUInt16(Result + Int64(N) * 2)^ := 0;
 end;
 
+{ S as NUL-terminated UTF-16 using StackBuf when it fits (StackCap units incl.
+  NUL), else heap-allocating via WideZ.  Pair with WideZFree. }
+function WideZBuf(const S: string; StackBuf: Pointer; StackCap: Int32): Pointer;
+var
+  Len, N: Int32;
+begin
+  Len := Int32(Length(S));
+  N := 0;
+  if Len > 0 then
+    N := W32MultiByteToWideChar(CP_UTF8, 0, PChar(S), Len, nil, 0);
+  if (StackBuf <> nil) and (N + 1 <= StackCap) then
+    Result := StackBuf
+  else
+    Result := _BlaiseGetMem((Int64(N) + 1) * 2);
+  if N > 0 then
+    W32MultiByteToWideChar(CP_UTF8, 0, PChar(S), Len, Result, N);
+  PUInt16(Result + Int64(N) * 2)^ := 0;
+end;
+
+procedure WideZFree(W, StackBuf: Pointer);
+begin
+  if (W <> nil) and (W <> StackBuf) then
+    _BlaiseFreeMem(W);
+end;
+
 { The UTF-16 units of NUL-terminated W before the NUL. }
 function WideLen(W: Pointer): Int32;
 begin
@@ -701,12 +726,13 @@ end;
 function OpenPath(const APath: string; AAccess, ADisposition,
   AFlags: UInt32): Pointer;
 var
+  StackW: array[0..259] of UInt16;
   W: Pointer;
 begin
-  W := WideZ(APath);
+  W := WideZBuf(APath, @StackW[0], 260);
   Result := W32CreateFileW(W, AAccess, FILE_SHARE_ALL, nil, ADisposition,
     AFlags, nil);
-  _BlaiseFreeMem(W);
+  WideZFree(W, @StackW[0]);
 end;
 
 function IsValidHandle(H: Pointer): Boolean;
@@ -793,11 +819,12 @@ end;
 { APath's attributes, or INVALID_FILE_ATTRIBUTES. }
 function PathAttributes(const APath: string): UInt32;
 var
+  StackW: array[0..259] of UInt16;
   W: Pointer;
 begin
-  W := WideZ(APath);
+  W := WideZBuf(APath, @StackW[0], 260);
   Result := W32GetFileAttributesW(W);
-  _BlaiseFreeMem(W);
+  WideZFree(W, @StackW[0]);
 end;
 
 function KindOfAttributes(AAttrs: UInt32; AFollowLinks: Boolean): Int32;
