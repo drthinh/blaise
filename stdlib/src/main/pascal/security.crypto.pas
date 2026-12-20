@@ -272,10 +272,6 @@ function ConstantTimeEqual(const A, B: string): Boolean;
 function RandomBytes(ACount: Int): string;
 function RandomHex(AByteCount: Int): string;
 
-{ HMAC-SHA512 (RFC 2104 / RFC 4231).  Returns raw 64-byte MAC / 128-char hex. }
-function HmacSha512(const AKey, AData: string): string;
-function HmacSha512Hex(const AKey, AData: string): string;
-
 { PBKDF2-HMAC-SHA256 key derivation (RFC 2898). }
 function Pbkdf2HmacSha256(const APassword, ASalt: string; AIterations, AKeyLen: Int): string;
 
@@ -1251,50 +1247,6 @@ end;
 function RandomHex(AByteCount: Int): string;
 begin
   Result := DigestToHex(RandomBytes(AByteCount));
-end;
-
-function HmacSha512(const AKey, AData: string): string;
-const
-  BLOCK_SIZE = 128;
-var
-  KeyBlock, InnerHash: string;
-  IPad, OPad: TStringBuilder;
-  I: Int;
-begin
-  if Length(AKey) > BLOCK_SIZE then
-    KeyBlock := Sha512(AKey)
-  else
-    KeyBlock := AKey;
-
-  IPad := TStringBuilder.Create();
-  OPad := TStringBuilder.Create();
-  try
-    for I := 0 to BLOCK_SIZE - 1 do
-    begin
-      if I < Length(KeyBlock) then
-      begin
-        IPad.AppendByte(Byte(KeyBlock[I]) xor $36);
-        OPad.AppendByte(Byte(KeyBlock[I]) xor $5C);
-      end
-      else
-      begin
-        IPad.AppendByte($36);
-        OPad.AppendByte($5C);
-      end;
-    end;
-    IPad.Append(AData);
-    InnerHash := Sha512(IPad.ToString());
-    OPad.Append(InnerHash);
-    Result := Sha512(OPad.ToString());
-  finally
-    IPad.Free();
-    OPad.Free();
-  end;
-end;
-
-function HmacSha512Hex(const AKey, AData: string): string;
-begin
-  Result := DigestToHex(HmacSha512(AKey, AData));
 end;
 
 function Pbkdf2HmacSha256(const APassword, ASalt: string; AIterations, AKeyLen: Int): string;
