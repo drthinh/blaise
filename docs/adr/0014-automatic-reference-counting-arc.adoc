@@ -115,15 +115,18 @@ of the destruction, so such a pair has no effect.
 ARC cannot automatically collect reference cycles. Blaise provides two
 non-owning reference attributes to break cycles and to model borrowed
 references — `[Weak]` and `[Unretained]` — applied to class- or
-interface-typed fields and local variables. Identifying cycles in a codebase
+interface-typed fields, local variables, program and unit globals (in a
+unit's interface or implementation section), threadvars and static vars
+of classes and records, generic or not. Identifying cycles in a codebase
 is the principal migration cost when porting from manual-free FPC code.
 
 === `[Weak]`
 
 `[Weak]` (analogous to `weak` in Swift) is a *safe* non-owning reference. The
-runtime registers each weak slot in a weak table; when the referent is freed,
-every weak slot pointing at it is automatically zeroed. Reading a weak slot
-therefore yields either a live object or `nil` — never a dangling pointer.
+slot holds not the object's address but that of a *weak box*, a small counted
+block that names the object and is shared by every weak reference to it; when
+the referent is freed, its box is emptied. Reading a weak slot therefore yields
+either a live object or `nil` — never a dangling pointer.
 
 [source,pascal]
 ----
@@ -132,9 +135,53 @@ TObserver = class
 end;
 ----
 
-Assignment lowers to `_WeakAssign` (which registers the slot) and scope
-exit / field cleanup lowers to `_WeakClear` (which unregisters it). There is
-a per-assignment cost for the registry bookkeeping.
+Assignment lowers to `_WeakAssign`, which finds or makes the object's box in a
+hash table keyed on the object and gives the slot a reference to it; scope
+exit / field cleanup lowers to `_WeakClear`, which drops that reference. There
+is a per-assignment cost for the lookup.
+
+A weak slot is thus an ordinary counted reference, to its box.  A `[Weak]`
+field of a record follows the record as a string field does: a copy copies the
+slot's word and adds a reference (`_WeakAddRef`), the copy it overwrites drops
+one (`_WeakRelease`), and code that moves elements by their bytes -- a growing
+dynamic array, `TList<T>`, `TDictionary<K, V>` -- needs to know nothing of weak
+references.
+
+The memory of a box is kept for later boxes and never returned to the
+allocator.  A debugger that shows the raw word of a `[Weak]` variable shows
+the box, whose first word is the object, or `nil`.
+
+The guarantee holds across threads.  A read that yields a reference --
+into a strong variable, as an argument, as the receiver of a call, or as
+the base of a field access -- is `_WeakLoad(slot)`, which reads the slot
+and retains its object as one step under a lock the release of that
+object's last reference also takes, and yields `nil` for an object whose
+last owner is releasing it on another thread.  The table and its locks are
+split into 64 stripes by the object's address, so threads using different
+objects rarely wait for each other.  The reference it took is held to the end of the statement, so
+the object outlives every use the statement makes of it.  A weak
+interface has a box of its own per object and interface table, which
+names both, so a read (`_WeakLoadIntf`) yields a pair that belongs
+together whatever another thread assigns to the slot (`_WeakAssignIntf`)
+meanwhile.  A test for `nil` (`= nil`, `<> nil`, `Assigned`) is a plain
+load of the slot and of its box: it does not touch the object and retains
+nothing, and it can only be stale by the same race that any later read
+resolves.  A `[Weak Self]` closure loads `Self` through `_WeakLoad` once,
+on entry, and holds it until it returns, so `Self` and its fields are
+the same live object, or `nil`, for the whole call.
+
+A weak slot assigned an object that is already being destroyed is left `nil`:
+the object's boxes have been, or are being, emptied, and one made now would
+outlive the block.
+
+Rejected: registering each slot by its address, so that the release of the
+object sets every slot to `nil`.  This was the first design.  A record with a
+`[Weak]` field could not be copied or moved: the runtime knew only the address
+the field was first assigned at, so the copy kept the address of a freed
+object, and the release of the object wrote to memory the record had left.
+Teaching every copy and move in the compiler, the runtime and the
+collections to re-register the field would have left out any code that
+moves raw memory.
 
 Use `[Weak]` when the referent may be destroyed while the reference is still
 reachable, and the holder must observe that (the slot going `nil`).
@@ -161,6 +208,26 @@ a reference into a long-lived pool (the Blaise compiler uses it for the
 type pool that outlives the AST).
 
 `[Weak]` and `[Unretained]` are mutually exclusive on the same declaration.
+
+`Free` on a `[Weak]` or `[Unretained]` reference releases nothing, since
+the reference holds nothing: `W.Free()` is `W := nil`, which leaves the
+object to its owners.
+
+A `[Weak]` or `[Unretained]` variable, field or static var cannot be
+passed as a `var` or `out` argument, and its address cannot be taken
+with `@`; either is a compile error that suggests copying it to a local
+first.  The called routine, or a store through the pointer, would treat
+the slot as an owning one: it would release a reference the slot never
+held and retain one the slot must not keep, and a `[Weak]` slot would
+not be registered for zeroing.  `Move` and `FillByte` already reject any
+class or interface operand.
+
+Passing such a slot by copy-in/copy-out, as Swift does for an `inout`
+argument (a strong temporary loaded from the slot, passed, then stored
+back through the slot's own path), was rejected as too invasive: every
+call form on both backends would need the write-back, and a receiver
+expression would have to be evaluated only once.  The rule can be
+relaxed to that later without breaking any program it accepts.
 
 === Choosing between them
 

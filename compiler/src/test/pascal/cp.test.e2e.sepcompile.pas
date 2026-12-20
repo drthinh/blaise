@@ -259,6 +259,20 @@ type
       released one (blaise-canvas-ui: every freed popup released the widget
       focused before it opened, and the third freed a combo box in use). }
     procedure TestWarmRebuild_ImportedWeakAndUnretainedFieldsStayNonOwning;
+    { [Weak] globals declared in a unit -- interface, implementation and
+      threadvar -- hold no reference and turn nil when their target dies,
+      and an [Unretained] one takes no reference, whether the program is
+      compiled against the unit's source or its cached interface.  All
+      were silently strong: the attribute was never resolved on a unit
+      global (BUG-20261219-weak-unit-global). }
+    procedure TestWarmRebuild_WeakUnitGlobalsZeroOnTargetDeath;
+    { [Weak] static vars of a class, a record and a generic class declared
+      in a unit hold no reference and turn nil when their target dies, and
+      an [Unretained] one takes no reference -- stored bare inside the
+      type's methods and qualified from the program, compiled against the
+      unit's source or its cached interface.  All were silently strong
+      (BUG-20261219-weak-static-var). }
+    procedure TestWarmRebuild_WeakStaticVarsZeroOnTargetDeath;
     { A class with no destructor of its own, whose ancestor (declared in
       another unit) has one: releasing an instance runs the ancestor's
       destructor whether that unit was compiled from source or loaded from
@@ -335,6 +349,9 @@ type
     procedure TestUnitCache_MissingDirectory_IsCreated;
     procedure TestCachedObject_FromAnotherTarget_IsRebuilt;
     procedure TestCachedObject_SameContainerOtherOS_IsRebuilt;
+    { BUG-20261216-unit-cache-defines: a unit cached without a --define was
+      reused after rebuilding with it, so its IFDEF branch never compiled }
+    procedure TestCachedObject_OtherDefines_IsRebuilt;
     { a program named after a unit in the build -- here one it reaches only
       through another unit -- is rejected: the x86-64 link left every
       program global unresolved }
@@ -1225,10 +1242,23 @@ const
       TLib = class
       strict private
         const Hidden = 99;
+        static var Slot: Int;
+      private
+        static var Count: Int;
       public
         const Shown = 1;
       end;
+      TRec = record
+        X: Int;
+      private
+        const Hidden: array[0..1] of Int = (7, 8);
+      end;
+    function Lib(): TLib;
     implementation
+    function Lib(): TLib;
+    begin
+      Result := TLib.Create()
+    end;
     end.
     ''';
   OkSrc =
@@ -1243,14 +1273,25 @@ const
     '''
     program UseHidden;
     uses VisDep;
+    type
+      TSub = class(TLib) end;
+    var
+      O: TLib;
+      S: TSub;
+      R: TRec;
     begin
-      WriteLn(TLib.Hidden)
-    end.
+      O := Lib();
     ''';
+  { by the type's name, through an instance, through an expression }
+  Bad: array[0..10] of string = ('WriteLn(TLib.Hidden)', 'WriteLn(O.Hidden)',
+    'WriteLn(Lib().Hidden)', 'WriteLn(TRec.Hidden[0])',
+    'WriteLn(R.Hidden[1])', 'TLib.Slot := 1', 'TLib.Count := 1',
+    'WriteLn(TLib.Count)', 'WriteLn(TSub.Hidden)', 'WriteLn(S.Hidden)',
+    'TSub.Count := 1');
 var
   DepPas, DepObj, OkPas, OkBin, BadPas, BadBin: string;
   Captured: string;
-  Rc: Int;
+  Rc, I: Int;
 begin
   if not ToolchainAvailable() then
   begin
@@ -1291,13 +1332,16 @@ begin
 
   { Step 4: the strict-private const must STILL be rejected.  Before the fix
     this compiled cleanly and printed 99. }
-  WriteFile(BadPas, BadSrc);
-  Rc := RunBlaise(['--source', BadPas, '--output', BadBin,
-                   '--unit-path', FScratch], Captured);
-  AssertTrue('blaise(use_hidden) must fail (got rc=' + IntToStr(Rc) +
-             ', output: ' + Captured + ')', Rc <> 0);
-  AssertTrue('error names the inaccessible member (got: ' + Captured + ')',
-             Pos('not accessible', Captured) >= 0)
+  for I := 0 to 10 do
+  begin
+    WriteFile(BadPas, BadSrc + Bad[I] + #10 + 'end.' + #10);
+    Rc := RunBlaise(['--source', BadPas, '--output', BadBin,
+                     '--unit-path', FScratch], Captured);
+    AssertTrue(Bad[I] + ' must fail (got rc=' + IntToStr(Rc) +
+               ', output: ' + Captured + ')', Rc <> 0);
+    AssertTrue(Bad[I] + ': error names the inaccessible member (got: ' +
+               Captured + ')', Pos('not accessible', Captured) >= 0)
+  end
 end;
 
 procedure TSepCompileTests.TestGenericClass_RoundTrip_WithoutSource;
@@ -4029,6 +4073,215 @@ begin
     '1 1' + #10, Captured)
 end;
 
+procedure TSepCompileTests.TestWarmRebuild_WeakUnitGlobalsZeroOnTargetDeath;
+const
+  UnitSrc =
+    '''
+    unit uweakg;
+    interface
+    type
+      TNode = class
+      public
+        destructor Destroy(); override;
+      end;
+    var
+      [Weak] UW: TNode;
+      [Unretained] UU: TObject;
+      Dtors: Int;
+    threadvar
+      [Weak] TW: TNode;
+    procedure StoreImpl(A: TNode);
+    function ImplIsNil(): Boolean;
+    implementation
+    var
+      [Weak] IW: TNode;
+    destructor TNode.Destroy();
+    begin
+      Dtors := Dtors + 1;
+      inherited Destroy();
+    end;
+    procedure StoreImpl(A: TNode);
+    begin
+      IW := A;
+    end;
+    function ImplIsNil(): Boolean;
+    begin
+      Result := IW = nil;
+    end;
+    end.
+    ''';
+  AppV1 =
+    '''
+    program WeakGApp;
+    uses uweakg;
+    type
+      PI32 = ^Int32;
+    function RC(P: Pointer): Int32;
+    begin
+      Result := PI32(P - 16)^
+    end;
+    var
+      S: TNode;
+      O: TObject;
+    begin
+      O := TObject.Create();
+      UU := O;
+      Write(RC(Pointer(O)), ' ');
+      S := TNode.Create();
+      UW := S;
+      TW := S;
+      StoreImpl(S);
+      Write(RC(Pointer(S)), ' ');
+      S := nil;
+      WriteLn(Dtors, ' ', UW = nil, ' ', TW = nil, ' ', ImplIsNil())
+    end.
+    ''';
+var
+  Dir, CacheDir, AppPas, Captured: string;
+  Rc: Int;
+begin
+  if not ToolchainAvailable() then
+  begin
+    Fail('toolchain missing — compiler or RTL not found');
+    Exit
+  end;
+  Dir      := FScratch + '/weak_unit_globals';
+  ForceDirectories(Dir);
+  CacheDir := Dir + '/units';
+  ForceDirectories(CacheDir);
+  AppPas   := Dir + '/weakgapp.pas';
+  WriteFile(Dir + '/uweakg.pas', UnitSrc);
+  WriteFile(AppPas, AppV1);
+
+  Rc := RunBlaise(['--source', AppPas, '--output', Dir + '/weakgapp1',
+                   '--unit-cache', CacheDir, '--unit-path', Dir,
+                   '--unit-path', ProjectRoot() + 'stdlib/src/main/pascal'], Captured);
+  AssertEquals('cold build exit code (out: ' + Captured + ')', 0, Rc);
+  Rc := RunBinary(Dir + '/weakgapp1', Captured);
+  AssertEquals('weakgapp1 exit code (out: ' + Captured + ')', 0, Rc);
+  AssertEquals('cold build: no reference taken, every weak global nil',
+    '1 1 1 TRUE TRUE TRUE' + #10, UpperCase(Captured));
+
+  { the program, edited, now compiles against uweakg's cached interface }
+  WriteFile(AppPas, AppV1 + '{ edited }' + #10);
+  Rc := RunBlaise(['--source', AppPas, '--output', Dir + '/weakgapp2',
+                   '--unit-cache', CacheDir, '--unit-path', Dir,
+                   '--unit-path', ProjectRoot() + 'stdlib/src/main/pascal'], Captured);
+  AssertEquals('warm rebuild exit code (out: ' + Captured + ')', 0, Rc);
+  Rc := RunBinary(Dir + '/weakgapp2', Captured);
+  AssertEquals('weakgapp2 exit code (out: ' + Captured + ')', 0, Rc);
+  AssertEquals('warm rebuild: the imported globals stay weak / unretained',
+    '1 1 1 TRUE TRUE TRUE' + #10, UpperCase(Captured))
+end;
+
+procedure TSepCompileTests.TestWarmRebuild_WeakStaticVarsZeroOnTargetDeath;
+const
+  UnitSrc =
+    '''
+    unit uweaks;
+    interface
+    type
+      TNode = class
+      public
+        destructor Destroy(); override;
+      end;
+      TReg = class
+      public
+        static var [Weak] Current: TNode;
+        static var [Unretained] Raw: TObject;
+        static procedure Track(A: TNode);
+        static function TrackedIsNil(): Boolean;
+      end;
+      TRecReg = record
+        static var [Weak] Last: TNode;
+      end;
+      TGReg<T> = class
+      public
+        static var [Weak] Item: T;
+      end;
+    var
+      Dtors: Int;
+    implementation
+    destructor TNode.Destroy();
+    begin
+      Dtors := Dtors + 1;
+      inherited Destroy();
+    end;
+    static procedure TReg.Track(A: TNode);
+    begin
+      Current := A;
+    end;
+    static function TReg.TrackedIsNil(): Boolean;
+    begin
+      Result := Current = nil;
+    end;
+    end.
+    ''';
+  AppV1 =
+    '''
+    program WeakSApp;
+    uses uweaks;
+    type
+      PI32 = ^Int32;
+    function RC(P: Pointer): Int32;
+    begin
+      Result := PI32(P - 16)^
+    end;
+    var
+      S: TNode;
+      O: TObject;
+    begin
+      O := TObject.Create();
+      TReg.Raw := O;
+      Write(RC(Pointer(O)), ' ');
+      S := TNode.Create();
+      TReg.Track(S);
+      TRecReg.Last := S;
+      TGReg<TNode>.Item := S;
+      Write(RC(Pointer(S)), ' ');
+      S := nil;
+      WriteLn(Dtors, ' ', TReg.TrackedIsNil(), ' ', TReg.Current = nil, ' ',
+        TRecReg.Last = nil, ' ', TGReg<TNode>.Item = nil)
+    end.
+    ''';
+var
+  Dir, CacheDir, AppPas, Captured: string;
+  Rc: Int;
+begin
+  if not ToolchainAvailable() then
+  begin
+    Fail('toolchain missing — compiler or RTL not found');
+    Exit
+  end;
+  Dir      := FScratch + '/weak_static_vars';
+  ForceDirectories(Dir);
+  CacheDir := Dir + '/units';
+  ForceDirectories(CacheDir);
+  AppPas   := Dir + '/weaksapp.pas';
+  WriteFile(Dir + '/uweaks.pas', UnitSrc);
+  WriteFile(AppPas, AppV1);
+
+  Rc := RunBlaise(['--source', AppPas, '--output', Dir + '/weaksapp1',
+                   '--unit-cache', CacheDir, '--unit-path', Dir,
+                   '--unit-path', ProjectRoot() + 'stdlib/src/main/pascal'], Captured);
+  AssertEquals('cold build exit code (out: ' + Captured + ')', 0, Rc);
+  Rc := RunBinary(Dir + '/weaksapp1', Captured);
+  AssertEquals('weaksapp1 exit code (out: ' + Captured + ')', 0, Rc);
+  AssertEquals('cold build: no reference taken, every weak static var nil',
+    '1 1 1 TRUE TRUE TRUE TRUE' + #10, UpperCase(Captured));
+
+  { the program, edited, now compiles against uweaks's cached interface }
+  WriteFile(AppPas, AppV1 + '{ edited }' + #10);
+  Rc := RunBlaise(['--source', AppPas, '--output', Dir + '/weaksapp2',
+                   '--unit-cache', CacheDir, '--unit-path', Dir,
+                   '--unit-path', ProjectRoot() + 'stdlib/src/main/pascal'], Captured);
+  AssertEquals('warm rebuild exit code (out: ' + Captured + ')', 0, Rc);
+  Rc := RunBinary(Dir + '/weaksapp2', Captured);
+  AssertEquals('weaksapp2 exit code (out: ' + Captured + ')', 0, Rc);
+  AssertEquals('warm rebuild: the imported static vars stay weak / unretained',
+    '1 1 1 TRUE TRUE TRUE TRUE' + #10, UpperCase(Captured))
+end;
+
 procedure TSepCompileTests.TestWarmRebuild_InheritedDestructorOfImportedClassRuns;
 const
   BaseSrc =
@@ -4904,6 +5157,76 @@ begin
   AssertEquals('freebsd rebuild exit code (out: ' + Captured + ')', 0, Rc);
   AssertTrue('the Linux object was reported, not linked',
     Pos('built for another target', Captured) >= 0);
+end;
+
+procedure TSepCompileTests.TestCachedObject_OtherDefines_IsRebuilt;
+const
+  UnitSrc =
+    '''
+    unit dflag.u;
+    interface
+    function Mode(): string;
+    implementation
+    function Mode(): string;
+    begin
+    {$IFDEF RELEASE}
+      Result := 'release'
+    {$ELSE}
+      Result := 'default'
+    {$ENDIF}
+    end;
+    end.
+    ''';
+  ProgSrc =
+    '''
+    program UseDflag;
+    uses dflag.u;
+    begin
+      WriteLn(Mode())
+    end.
+    ''';
+var
+  Dir, ProgPas, CacheDir, Captured: string;
+  Rc: Int;
+begin
+  if not FileExists(BlaisePath()) then
+  begin
+    Fail('blaise binary missing at ' + BlaisePath());
+    Exit
+  end;
+  Dir := FScratch + '/dflag';
+  CacheDir := Dir + '/units';
+  ForceDirectories(CacheDir);
+  WriteFile(Dir + '/dflag.u.pas', UnitSrc);
+  ProgPas := Dir + '/use_dflag.pas';
+  WriteFile(ProgPas, ProgSrc);
+
+  Rc := RunBlaise(['--source', ProgPas, '--output', Dir + '/p1',
+                   '--unit-cache', CacheDir, '--unit-path', Dir], Captured);
+  AssertEquals('build without the define (out: ' + Captured + ')', 0, Rc);
+  Rc := RunBinary(Dir + '/p1', Captured);
+  AssertEquals('build 1 run', 0, Rc);
+  AssertEquals('build 1 takes the ELSE branch', 'default' + #10, Captured);
+
+  { Same cache, now with the define: the cached unit was compiled with the
+    other branch and must not be reused. }
+  Rc := RunBlaise(['--source', ProgPas, '--output', Dir + '/p2',
+                   '--unit-cache', CacheDir, '--unit-path', Dir,
+                   '--define', 'RELEASE'], Captured);
+  AssertEquals('build with the define (out: ' + Captured + ')', 0, Rc);
+  Rc := RunBinary(Dir + '/p2', Captured);
+  AssertEquals('build 2 run', 0, Rc);
+  AssertEquals('build 2 takes the IFDEF branch', 'release' + #10, Captured);
+
+  { And dropping the define again goes back to the ELSE branch. }
+  Rc := RunBlaise(['--source', ProgPas, '--output', Dir + '/p3',
+                   '--unit-cache', CacheDir, '--unit-path', Dir], Captured);
+  AssertEquals('build without the define again (out: ' + Captured + ')',
+    0, Rc);
+  Rc := RunBinary(Dir + '/p3', Captured);
+  AssertEquals('build 3 run', 0, Rc);
+  AssertEquals('build 3 takes the ELSE branch again', 'default' + #10,
+    Captured);
 end;
 
 procedure TSepCompileTests.TestProgramNamedAfterUnitInBuild_IsRejected;

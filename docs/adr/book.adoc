@@ -94,6 +94,8 @@ include::0052-triple-single-quote-text-blocks.adoc[leveloffset=+2]
 
 include::0145-string-indices-are-always-bounds-checked.adoc[leveloffset=+2]
 
+include::0148-char-literals-as-case-labels-and-set-elements.adoc[leveloffset=+2]
+
 == Numbers
 
 include::0010-integer-types.adoc[leveloffset=+2]
@@ -144,6 +146,8 @@ include::0137-a-set-of-an-explicitly-numbered-enum-is-sized-by-its-highest.adoc[
 
 include::0143-enumeration-names.adoc[leveloffset=+2]
 
+include::0152-unrelated-enumerations-are-incompatible.adoc[leveloffset=+2]
+
 == Constants and variables
 
 include::0062-typed-constants.adoc[leveloffset=+2]
@@ -180,6 +184,8 @@ include::0136-an-explicitly-numbered-enum-indexes-an-array-over-its.adoc[levelof
 
 include::0144-static-and-open-array-indices-are-always-bounds-checked.adoc[leveloffset=+2]
 
+include::0151-an-array-constant-converts-to-a-dynamic-array.adoc[leveloffset=+2]
+
 == Records
 
 include::0011-packed-records.adoc[leveloffset=+2]
@@ -208,6 +214,8 @@ include::0131-types-and-generic-routines-declared-inside-a-routine.adoc[leveloff
 
 include::0138-inline-procedural-types.adoc[leveloffset=+2]
 
+include::0150-const-parameters-are-read-only.adoc[leveloffset=+2]
+
 == Classes
 
 include::0012-indexed-properties.adoc[leveloffset=+2]
@@ -231,6 +239,8 @@ include::0123-static-class-members-one-keyword-no-class-keyword-overload.adoc[le
 include::0124-member-visibility-enforcement-private-protected-strict.adoc[leveloffset=+2]
 
 include::0132-nested-types-a-type-as-a-namespace.adoc[leveloffset=+2]
+
+include::0153-a-constructor-call-evaluates-its-arguments-before-allocating.adoc[leveloffset=+2]
 
 == Interfaces
 

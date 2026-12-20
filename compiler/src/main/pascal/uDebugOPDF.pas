@@ -96,9 +96,9 @@ type
     procedure EmitAllTypes;
     procedure EmitGlobalVars;
     procedure EmitFunctionScopes;
-    function ClassOwnerUnit(AType: TRecordTypeDesc): string;
-    function MangledClassSym(AType: TRecordTypeDesc): string;
-    function MethodOwnerSym(AType: TRecordTypeDesc): string;
+    function ClassOwnerUnit(AType: TTypeDesc): string;
+    function MangledClassSym(AType: TTypeDesc): string;
+    function MethodOwnerSym(AType: TTypeDesc): string;
     procedure EmitFactsTypes;
     procedure EmitFunctionScopesFromFacts;
     procedure EmitFactParameter(AVar: TDbgVar; var ADeclIdx: Int);
@@ -111,7 +111,16 @@ type
     procedure PatchUnitDirRecordCount;
     procedure DoEmit;
     function  FuncLabel(AMethod: TMethodDecl): string;
+    { The name that identifies AType's record, and whose hash is its TypeID.
+      Two units, or two routines, may each declare a type of one name, so a
+      declared type's is qualified ('ue.TRec', 'TRec$p$1'). }
     function  CanonicalName(AType: TTypeDesc): string;
+    { The name a debugger shows for AType: as its declaration writes it. }
+    function  ShownName(AType: TTypeDesc): string;
+    { The type ATypeDecl declares; nil if unknown. }
+    function  DeclaredType(ATypeDecl: TTypeDecl): TTypeDesc;
+    { The type named AName, as a constant of this unit or program means it. }
+    function  FindNamedType(const AName: string): TTypeDesc;
     function  FieldsPayloadSize(ARec: TRecordTypeDesc): Int;
     procedure EmitFields(ARec: TRecordTypeDesc);
     function  ActiveSymTable: TSymbolTable;
@@ -397,10 +406,64 @@ begin
                 CanonicalName(TOpenArrayTypeDesc(AType).ElementType);
   else
     if AType.Name = '' then
-      Result := 'Pointer'
-    else
-      Result := AType.Name;
+    begin
+      if AType.Kind = tySet then
+        Exit('set of ' + CanonicalName(TSetTypeDesc(AType).BaseType));
+      Exit('Pointer');
+    end;
+    Result := TypeKeyName(AType);
+    { TypeKeyName leaves a named subrange unqualified, as it is compatible
+      with its base; but two units' subranges differ in size and bounds }
+    if AType.IsSubrange and (Result = AType.Name) and
+       (ClassOwnerUnit(AType) <> '') then
+      Result := AType.OwningUnit + '.' + AType.Name;
   end;
+end;
+
+function TOPDFEmitter.ShownName(AType: TTypeDesc): string;
+begin
+  if (AType.Kind = tyPointer) and (TPointerTypeDesc(AType).BaseType <> nil) then
+    Exit('^' + ShownName(TPointerTypeDesc(AType).BaseType));
+  Result := CanonicalName(AType);
+  if (AType.OwningUnit <> '') and
+     (Result = AType.OwningUnit + '.' + AType.Name) then
+    Result := AType.Name;
+  Result := WithoutLocalKeys(Result);
+end;
+
+function TOPDFEmitter.FindNamedType(const AName: string): TTypeDesc;
+
+  function FindIn(ABlock: TBlock): TTypeDesc;
+  var
+    I: Int;
+  begin
+    Result := nil;
+    for I := 0 to ABlock.TypeDecls.Count - 1 do
+      if SameText(TTypeDecl(ABlock.TypeDecls.Items[I]).Name, AName) then
+        Result := DeclaredType(TTypeDecl(ABlock.TypeDecls.Items[I]));
+  end;
+
+begin
+  if (AName = '') or (Self.ActiveSymTable() = nil) then
+    Exit(nil);
+  if FUnit <> nil then
+  begin
+    Result := FindIn(FUnit.ImplBlock);
+    if Result = nil then
+      Result := FindIn(FUnit.IntfBlock);
+  end
+  else
+    Result := FindIn(FProgram.Block);
+  if Result = nil then
+    Result := Self.ActiveSymTable().FindType(AName);
+end;
+
+function TOPDFEmitter.DeclaredType(ATypeDecl: TTypeDecl): TTypeDesc;
+begin
+  { a name may find another unit's type }
+  Result := TTypeDesc(ATypeDecl.ResolvedDesc);
+  if Result = nil then
+    Result := Self.ActiveSymTable().FindType(ATypeDecl.Name);
 end;
 
 function TOPDFEmitter.FieldsPayloadSize(ARec: TRecordTypeDesc): Int;
@@ -493,7 +556,7 @@ begin
   else
     SubKind := SK_INTEGER; IsSigned := 0;
   end;
-  RecSize := 9 + Length(CName);
+  RecSize := 9 + Length(ShownName(AType));
 
   L('');
   L('    # recPrimitive: ' + CName);
@@ -502,7 +565,7 @@ begin
   L('    .byte ' + IntToStr(SzB) + '  # SizeInBytes');
   L('    .byte ' + IntToStr(IsSigned) + '  # IsSigned');
   L('    .byte ' + IntToStr(SubKind) + '  # SubKind');
-  EmitStrField(CName);
+  EmitStrField(ShownName(AType));
 end;
 
 procedure TOPDFEmitter.EmitUtf8Str;
@@ -538,7 +601,7 @@ var
   CName: string;
   RecSize, MembSize, I: Int;
 begin
-  CName := AType.Name;
+  CName := CanonicalName(AType);
   if HasBeenEmitted(CName) then Exit;
   MarkEmitted(CName);
 
@@ -546,7 +609,7 @@ begin
   for I := 0 to AType.Members.Count - 1 do
     MembSize := MembSize + 8 + 2 + Length(AType.Members.Strings[I]);
 
-  RecSize := 11 + Length(CName) + MembSize;
+  RecSize := 11 + Length(ShownName(AType)) + MembSize;
 
   L('');
   L('    # recEnum: ' + CName);
@@ -554,7 +617,7 @@ begin
   L('    .4byte ' + IntToStr(GetOrAllocTypeID(CName)) + '  # TypeID');
   L('    .byte 4                          # SizeInBytes');
   L('    .4byte ' + IntToStr(AType.Members.Count) + '  # MemberCount');
-  EmitStrField(CName);
+  EmitStrField(ShownName(AType));
   for I := 0 to AType.Members.Count - 1 do
   begin
     L('    # member: ' + AType.Members.Strings[I]);
@@ -572,7 +635,7 @@ var
   RecSize, I: Int;
   F: TFieldInfo;
 begin
-  CName := AType.Name;
+  CName := CanonicalName(AType);
   if HasBeenEmitted(CName) then Exit;
   MarkEmitted(CName);
 
@@ -583,7 +646,7 @@ begin
       EmitTypeDesc(F.TypeDesc);
   end;
 
-  RecSize := 14 + Length(CName) + FieldsPayloadSize(AType);
+  RecSize := 14 + Length(ShownName(AType)) + FieldsPayloadSize(AType);
 
   L('');
   L('    # recRecord: ' + CName);
@@ -591,29 +654,29 @@ begin
   L('    .4byte ' + IntToStr(GetOrAllocTypeID(CName)) + '  # TypeID');
   L('    .4byte ' + IntToStr(AType.Fields.Count) + '  # FieldCount');
   L('    .4byte ' + IntToStr(AType.TotalSize()) + '  # TotalSize');
-  EmitStrField(CName);
+  EmitStrField(ShownName(AType));
   EmitFields(AType);
   { record properties (Delphi/FPC advanced records), recorded exactly as a
     class's: field offset or getter/setter symbol }
   EmitProperties(AType);
 end;
 
-function TOPDFEmitter.ClassOwnerUnit(AType: TRecordTypeDesc): string;
+function TOPDFEmitter.ClassOwnerUnit(AType: TTypeDesc): string;
 begin
   { The unit whose prefix the backend puts on AType's symbols, or '' when
-    they are bare.  Generic instances are ALWAYS bare: the same instance is
-    materialised (weak) by every compilation that touches it, so its symbols
-    are unit-independent -- TX86_64Backend.ClassSymOf, TArm64Backend.ClassSym
-    and PropAccessorSym.  Resolve directly from AType.OwningUnit (matching
-    TX86_64Backend.ClassSymOf) instead of ActiveSymTable().Lookup(Name), which
-    would pick a same-named alias unit (e.g. Vcl.Graphics vs gui.graphics).
-    In WHOLE-PROGRAM mode the program's own classes are bare; in UNIT mode
-    there is no program, so even the unit's own classes carry their unit
-    prefix.  System and the RTL units stay bare. }
-  Result := '';
-  if (AType = nil) or (Pos('<', AType.Name) >= 0) then Exit;
+    they are bare.  It comes from the type itself, as in the backends
+    (ClassSymOf, PropAccessorSym): a lookup by name finds the program's class
+    for a unit's of the same name.  Generic instances are ALWAYS bare: the
+    same instance is materialised (weak) by every compilation that touches
+    it, so its symbols are unit-independent, and its OwningUnit is merely the
+    unit that first instantiated it (StrUtils for TList<String>), which a
+    dependent unit's section must not name (GH #253).  The program's own
+    classes, System's and the RTL units' are bare as well. }
+  if (AType = nil) or (Pos('<', AType.Name) >= 0) then
+    Exit('');
   Result := AType.OwningUnit;
-  if (Result = '') or
+  if (Result = '') or (Result = '<program>') or
+     SameText(Result, GProgramOwner) or
      ((FProgram <> nil) and SameText(Result, FProgram.Name)) or
      SameText(Result, 'System') or
      ((Length(Result) >= 4) and SameText(Copy(Result, 0, 4), 'rtl.')) or
@@ -621,7 +684,7 @@ begin
     Result := '';
 end;
 
-function TOPDFEmitter.MangledClassSym(AType: TRecordTypeDesc): string;
+function TOPDFEmitter.MangledClassSym(AType: TTypeDesc): string;
 var
   Owner: string;
 begin
@@ -630,10 +693,7 @@ begin
     ClassOwnerPrefix turns the dots into underscores (vtable_My_Unit_TFoo),
     while arm64's ClassPrefixOwner keeps them (vtable_My.Unit_TFoo). }
   if AType = nil then
-  begin
-    Result := '';
-    Exit;
-  end;
+    Exit('');
   Owner := ClassOwnerUnit(AType);
   if Owner = '' then
     Result := CodegenMangle(AType.Name)
@@ -643,47 +703,34 @@ begin
     Result := MangleUnitPrefix(Owner) + CodegenMangle(AType.Name);
 end;
 
-function TOPDFEmitter.MethodOwnerSym(AType: TRecordTypeDesc): string;
-var
-  Owner: string;
+function TOPDFEmitter.MethodOwnerSym(AType: TTypeDesc): string;
 begin
   { The '<Owner>' part of a method symbol '<Owner>_<Method>'.  Method
     definitions take the semantic pass's MangleUnitPrefix on both ISAs, so a
     dotted unit's dots are always underscores here. }
   if AType = nil then
-  begin
-    Result := '';
-    Exit;
-  end;
-  Owner := ClassOwnerUnit(AType);
-  if Owner = '' then
-    Result := CodegenMangle(AType.Name)
-  else
-    Result := MangleUnitPrefix(Owner) + CodegenMangle(AType.Name);
+    Exit('');
+  Result := MangleUnitPrefix(ClassOwnerUnit(AType)) + CodegenMangle(AType.Name);
 end;
 
 procedure TOPDFEmitter.EmitClass(AType: TRecordTypeDesc);
 var
-  CName, ParentName: string;
+  CName: string;
   ParentID: UInt32;
   RecSize, I: Int;
   F: TFieldInfo;
 begin
-  CName := AType.Name;
+  CName := CanonicalName(AType);
   if HasBeenEmitted(CName) then Exit;
   MarkEmitted(CName);
 
   if AType.Parent <> nil then
   begin
     EmitClass(AType.Parent);
-    ParentName := AType.Parent.Name;
-    ParentID   := GetOrAllocTypeID(ParentName);
+    ParentID := GetOrAllocTypeID(CanonicalName(AType.Parent));
   end
   else
-  begin
-    ParentName := '';
-    ParentID   := 0;
-  end;
+    ParentID := 0;
 
   for I := 0 to AType.Fields.Count - 1 do
   begin
@@ -692,7 +739,7 @@ begin
       EmitTypeDesc(F.TypeDesc);
   end;
 
-  RecSize := 26 + Length(CName) + FieldsPayloadSize(AType);
+  RecSize := 26 + Length(ShownName(AType)) + FieldsPayloadSize(AType);
 
   L('');
   L('    # recClass: ' + CName);
@@ -705,7 +752,7 @@ begin
     L('    .quad 0  # VMTAddress (no vtable)');
   L('    .4byte ' + IntToStr(AType.TotalSize()) + '  # InstanceSize');
   L('    .4byte ' + IntToStr(AType.Fields.Count) + '  # FieldCount');
-  EmitStrField(CName);
+  EmitStrField(ShownName(AType));
   EmitFields(AType);
   EmitProperties(AType);
 end;
@@ -728,35 +775,29 @@ begin
 end;
 
 { The storage symbol of a global (or class) variable, as the backend names it.
-  x86-64: the bare name (an interface global's object half is Name_obj).
-  arm64: '_g_' + the owner-prefixed name on every OS (TArm64Backend.GlobalSym
-  and EmitGlobalsSection) -- never DarwinSym'd; an interface global's object
-  half is the '_g_' symbol itself, its itab half '<sym>_itab' follows it. }
+  A unit's module variable carries its owner's prefix on both CPUs
+  (MangleUnitPrefix: empty for the program and the unmangled RTL units).
+  x86-64: the prefixed name (TX86_64Backend.GlobalSymName); an interface
+  global's object half is <sym>_obj.  arm64: '_g_' + the prefixed name on
+  every OS (TArm64Backend.GlobalSym and EmitGlobalsSection) -- never
+  DarwinSym'd; an interface global's object half is the '_g_' symbol itself,
+  its itab half '<sym>_itab' follows it. }
 function TOPDFEmitter.GlobalVarSym(const AVarName: string; AType: TTypeDesc;
   AIsClassVar: Boolean): string;
 var
-  Base: string;
+  Prefix: string;
 begin
+  Prefix := '';
+  if (not AIsClassVar) and (FUnit <> nil) then
+    Prefix := MangleUnitPrefix(FUnit.Name);
   if FTargetArch = 4 then
-  begin
-    if (not AIsClassVar) and (FUnit <> nil) then
-      Result := '_g_' + MangleUnitPrefix(FUnit.Name) + AVarName
-    else
-      Result := '_g_' + AVarName;
-  end
+    Result := '_g_' + Prefix + AVarName
+  else if (AType <> nil) and (AType.Kind = tyInterface) then
+    { Interface globals are two labels, <sym>_obj + <sym>_itab -- there is
+      no bare symbol.  Point the record at the object-pointer half. }
+    Result := Prefix + AVarName + '_obj'
   else
-  begin
-    if (not AIsClassVar) and (FUnit <> nil) then
-      Base := MangleUnitPrefix(FUnit.Name) + AVarName
-    else
-      Base := AVarName;
-    if (AType <> nil) and (AType.Kind = tyInterface) then
-      { Interface globals are two labels, Name_obj + Name_itab -- there is no
-        bare Name symbol.  Point the record at the object-pointer half. }
-      Result := Base + '_obj'
-    else
-      Result := Base;
-  end;
+    Result := Prefix + AVarName;
 end;
 
 procedure TOPDFEmitter.EmitGlobalVar(const AVarName: string; AType: TTypeDesc;
@@ -1027,13 +1068,13 @@ begin
   else
     TargetID := 0;
 
-  RecSize := 10 + Length(CName);
+  RecSize := 10 + Length(ShownName(AType));
   L('');
   L('    # recPointer: ' + CName);
   EmitRecHdr(REC_POINTER, RecSize);
   L('    .4byte ' + IntToStr(GetOrAllocTypeID(CName)) + '  # TypeID');
   L('    .4byte ' + IntToStr(TargetID) + '  # TargetTypeID (0 = untyped)');
-  EmitStrField(CName);
+  EmitStrField(ShownName(AType));
 end;
 
 procedure TOPDFEmitter.EmitOpaquePointer(AType: TTypeDesc);
@@ -1048,13 +1089,13 @@ begin
   if HasBeenEmitted(CName) then Exit;
   MarkEmitted(CName);
 
-  RecSize := 10 + Length(CName);
+  RecSize := 10 + Length(ShownName(AType));
   L('');
   L('    # recPointer: ' + CName);
   EmitRecHdr(REC_POINTER, RecSize);
   L('    .4byte ' + IntToStr(GetOrAllocTypeID(CName)) + '  # TypeID');
   L('    .4byte 0  # TargetTypeID (0 = untyped)');
-  EmitStrField(CName);
+  EmitStrField(ShownName(AType));
 end;
 
 procedure TOPDFEmitter.EmitArray(AType: TTypeDesc);
@@ -1075,7 +1116,8 @@ begin
     ElemName := CanonicalName(SA.ElementType);
     ElemID   := GetOrAllocTypeID(ElemName);
     IsDyn    := 0;
-    RecSize  := 12 + Length(CName) + 16;  { 12 fixed + name + 1×TArrayBound (16 bytes) }
+    { 12 fixed + name + 1×TArrayBound (16 bytes) }
+    RecSize  := 12 + Length(ShownName(AType)) + 16;
     L('');
     L('    # recArray (static): ' + CName);
     EmitRecHdr(REC_ARRAY, RecSize);
@@ -1083,7 +1125,7 @@ begin
     L('    .4byte ' + IntToStr(ElemID) + '  # ElementTypeID');
     L('    .byte 1  # Dimensions');
     L('    .byte ' + IntToStr(IsDyn) + '  # IsDynamic');
-    EmitStrField(CName);
+    EmitStrField(ShownName(AType));
     L('    .quad ' + IntToStr(SA.LowBound) + '  # LowerBound');
     L('    .quad ' + IntToStr(SA.HighBound) + '  # UpperBound');
   end
@@ -1093,7 +1135,7 @@ begin
     ElemName := CanonicalName(TDynArrayTypeDesc(AType).ElementType);
     ElemID   := GetOrAllocTypeID(ElemName);
     IsDyn    := 1;
-    RecSize  := 12 + Length(CName);
+    RecSize  := 12 + Length(ShownName(AType));
     L('');
     L('    # recArray (dynamic): ' + CName);
     EmitRecHdr(REC_ARRAY, RecSize);
@@ -1101,7 +1143,7 @@ begin
     L('    .4byte ' + IntToStr(ElemID) + '  # ElementTypeID');
     L('    .byte 1  # Dimensions');
     L('    .byte ' + IntToStr(IsDyn) + '  # IsDynamic');
-    EmitStrField(CName);
+    EmitStrField(ShownName(AType));
   end
   else
   begin
@@ -1112,7 +1154,7 @@ begin
     EmitTypeDesc(TOpenArrayTypeDesc(AType).ElementType);
     ElemName := CanonicalName(TOpenArrayTypeDesc(AType).ElementType);
     ElemID   := GetOrAllocTypeID(ElemName);
-    RecSize  := 12 + Length(CName);
+    RecSize  := 12 + Length(ShownName(AType));
     L('');
     L('    # recArray (open): ' + CName);
     EmitRecHdr(REC_ARRAY, RecSize);
@@ -1120,7 +1162,7 @@ begin
     L('    .4byte ' + IntToStr(ElemID) + '  # ElementTypeID');
     L('    .byte 1  # Dimensions');
     L('    .byte 2  # ArrayKind');
-    EmitStrField(CName);
+    EmitStrField(ShownName(AType));
   end;
 end;
 
@@ -1130,16 +1172,16 @@ var
   BaseID: UInt32;
   SzB, RecSize: Int;
 begin
-  CName := AType.Name;
-  if CName = '' then CName := 'set of ' + AType.BaseType.Name;
+  CName := CanonicalName(AType);
   if HasBeenEmitted(CName) then Exit;
   MarkEmitted(CName);
 
   EmitTypeDesc(AType.BaseType);
-  BaseID := GetOrAllocTypeID(AType.BaseType.Name);
+  BaseID := GetOrAllocTypeID(CanonicalName(AType.BaseType));
 
   SzB := AType.RawSize();
-  RecSize := 15 + Length(CName);  { 4(TypeID)+4(BaseTypeID)+1(SzB)+4(LBound)+2(NameLen) }
+  { 4(TypeID)+4(BaseTypeID)+1(SzB)+4(LBound)+2(NameLen) }
+  RecSize := 15 + Length(ShownName(AType));
 
   L('');
   L('    # recSet: ' + CName);
@@ -1148,7 +1190,7 @@ begin
   L('    .4byte ' + IntToStr(BaseID) + '  # BaseTypeID');
   L('    .byte ' + IntToStr(SzB) + '  # SizeInBytes');
   L('    .4byte 0  # LowerBound');
-  EmitStrField(CName);
+  EmitStrField(ShownName(AType));
 end;
 
 procedure TOPDFEmitter.EmitInterface(AType: TInterfaceTypeDesc);
@@ -1158,14 +1200,14 @@ var
   I, MethodRecSize, RecSize: Int;
   MName: string;
 begin
-  CName := AType.Name;
+  CName := CanonicalName(AType);
   if HasBeenEmitted(CName) then Exit;
   MarkEmitted(CName);
 
   if AType.Parent <> nil then
   begin
     EmitInterface(AType.Parent);
-    ParentID := GetOrAllocTypeID(AType.Parent.Name);
+    ParentID := GetOrAllocTypeID(CanonicalName(AType.Parent));
   end
   else
     ParentID := 0;
@@ -1174,7 +1216,7 @@ begin
   for I := 0 to AType.MethodCount() - 1 do
     MethodRecSize := MethodRecSize + 7 + Length(AType.MethodName(I));
 
-  RecSize := 31 + Length(CName) + MethodRecSize;
+  RecSize := 31 + Length(ShownName(AType)) + MethodRecSize;
   { 4(TypeID)+4(ParentID)+1(IntfType)+16(GUID)+4(MethodCount)+2(NameLen) = 31 }
 
   L('');
@@ -1185,7 +1227,7 @@ begin
   L('    .byte 0  # IntfType: itfCOM');
   L('    .byte 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0  # GUID (zeroed)');
   L('    .4byte ' + IntToStr(AType.MethodCount()) + '  # MethodCount');
-  EmitStrField(CName);
+  EmitStrField(ShownName(AType));
   for I := 0 to AType.MethodCount() - 1 do
   begin
     MName := AType.MethodName(I);
@@ -1208,7 +1250,7 @@ var
   ReadIsAbstract, WriteIsAbstract: Boolean;
 begin
   if AClass.Properties.Count = 0 then Exit;
-  ClassTypeID := GetOrAllocTypeID(AClass.Name);
+  ClassTypeID := GetOrAllocTypeID(CanonicalName(AClass));
   for I := 0 to AClass.Properties.Count - 1 do
   begin
     PI := TPropertyInfo(AClass.Properties.Items[I]);
@@ -1316,6 +1358,7 @@ procedure TOPDFEmitter.EmitConstantsFromList(AList: TObjectList);
 var
   I: Int;
   C: TConstDecl;
+  T: TTypeDesc;
   TypeID: UInt32;
   RecSize: Int;
 begin
@@ -1359,10 +1402,10 @@ begin
       { Ordinal constant.  A typed ordinal (e.g. Boolean) carries its type so
         the debugger renders it symbolically (True/False); untyped integers
         use TypeID 0. }
-      if (C.TypeName <> '') and HasBeenEmitted(C.TypeName) then
-        TypeID := GetOrAllocTypeID(C.TypeName)
-      else
-        TypeID := 0;
+      TypeID := 0;
+      T := FindNamedType(C.TypeName);
+      if (T <> nil) and HasBeenEmitted(CanonicalName(T)) then
+        TypeID := GetOrAllocTypeID(CanonicalName(T));
       RecSize := 19 + Length(C.Name);  { 11 fixed + 8 (Int64 value) + name }
       L('');
       L('    # recConstant: ' + C.Name);
@@ -1393,22 +1436,19 @@ var
   I, J: Int;
   TD: TTypeDecl;
   TDesc: TTypeDesc;
-  ST: TSymbolTable;
   NestedList: TObjectList;
 begin
-  ST := Self.ActiveSymTable();
-  if ST = nil then Exit;
+  if Self.ActiveSymTable() = nil then Exit;
   for I := 0 to ABlock.TypeDecls.Count - 1 do
   begin
     TD := TTypeDecl(ABlock.TypeDecls.Items[I]);
-    TDesc := ST.FindType(TD.Name);
+    TDesc := DeclaredType(TD);
     if TDesc <> nil then
       EmitTypeDesc(TDesc);
     { A nested `type` section is not in ABlock.TypeDecls — it hangs off the
       enclosing class/record def.  Without this the debugger has no layout
       for TOuter.TInner, so a variable of that type is uninspectable
-      (GH #175 Stage 3).  The descriptor is in the table under the QUALIFIED
-      name, which is what the semantic pass registered. }
+      (GH #175 Stage 3). }
     NestedList := nil;
     if TD.Def is TClassTypeDef then
       NestedList := TClassTypeDef(TD.Def).NestedTypeDecls
@@ -1417,8 +1457,7 @@ begin
     if NestedList <> nil then
       for J := 0 to NestedList.Count - 1 do
       begin
-        TDesc := ST.FindType(
-          TD.Name + '.' + TTypeDecl(NestedList.Items[J]).Name);
+        TDesc := TTypeDesc(TTypeDecl(NestedList.Items[J]).ResolvedDesc);
         if TDesc <> nil then
           EmitTypeDesc(TDesc);
       end;

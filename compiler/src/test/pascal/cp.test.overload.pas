@@ -77,6 +77,16 @@ type
       reporting the widenings as equally good (FPC and Delphi agree): routines
       and methods alike; an equidistant pair is still ambiguous }
     procedure TestSem_NarrowArg_PicksClosestWidening;
+    { `inherited M(args)`, a statement or a value, binds the parent's
+      overload the arguments fit, with its defaults, and rejects arguments
+      none fits: it bound the first one declared }
+    procedure TestSem_InheritedCall_ResolvesOverload;
+    { an error in an `as` cast names its line: it was reported at line 0 }
+    procedure TestSem_AsCastError_HasItsPosition;
+    { an override that differs from the virtual method it names only in the
+      `overload` directive is rejected with what to write (ADR-0041),
+      whichever of the two lacks it }
+    procedure TestSem_OverrideOverloadMismatch_NamesTheDirective;
     { GH #268: an enum argument against Int32/Int64 overloads picks Int32 }
     procedure TestSem_EnumArg_PicksInt32OverInt64;
     { an integer argument to F(Float32) / F(Float64) picks Float64, which
@@ -1201,6 +1211,90 @@ begin
       Outer()
     end.
     '''));
+end;
+
+procedure TOverloadTests.TestSem_InheritedCall_ResolvesOverload;
+const
+  Src = '''
+    program P;
+    type
+      TBase = class
+        constructor Create(A: Int32); overload;
+        constructor Create(const S: string); overload;
+        function F(A: Int32): string; overload;
+        function F(const S: string; N: Int32 = 2): string; overload;
+      end;
+      TKid = class(TBase)
+        constructor Create(); overload;
+        function G(): string;
+      end;
+    constructor TBase.Create(A: Int32); begin end;
+    constructor TBase.Create(const S: string); begin end;
+    function TBase.F(A: Int32): string; begin Result := '' end;
+    function TBase.F(const S: string; N: Int32): string; begin Result := S end;
+    constructor TKid.Create(); begin inherited Create(%s) end;
+    function TKid.G(): string; begin Result := inherited F(%s) end;
+    begin
+    end.
+    ''';
+begin
+  AssertEquals('the string overloads', '',
+    SemanticError(Format(Src, [#39'x'#39, #39'y'#39])));
+  AssertEquals('the integer overloads', '',
+    SemanticError(Format(Src, ['1', '2'])));
+  AssertTrue('no constructor fits',
+    Pos('No matching overload', SemanticError(Format(Src, ['1.5', '2']))) >= 0);
+  AssertTrue('no function fits',
+    Pos('No matching overload', SemanticError(Format(Src, ['1', '1.5']))) >= 0);
+end;
+
+procedure TOverloadTests.TestSem_AsCastError_HasItsPosition;
+var
+  Err: string;
+begin
+  Err := SemanticError('''
+    program P;
+    type
+      IFoo = interface
+        procedure X();
+      end;
+    var
+      W: IFoo;
+      O: TObject;
+    begin
+      O := W as TObject;
+    end.
+    ''');
+  AssertTrue('at the cast: ' + Err, Pos('at line 10 col 10', Err) >= 0);
+end;
+
+procedure TOverloadTests.TestSem_OverrideOverloadMismatch_NamesTheDirective;
+const
+  Src = '''
+    program P;
+    type
+      TBase = class
+        procedure M(A: Int32); virtual; %s
+      end;
+      TKid = class(TBase)
+        procedure M(A: Int32); override; %s
+      end;
+    procedure TBase.M(A: Int32); begin end;
+    procedure TKid.M(A: Int32); begin end;
+    begin
+    end.
+    ''';
+var
+  Err: string;
+begin
+  AssertEquals('both', '', SemanticError(Format(Src, ['overload;', 'overload;'])));
+  AssertEquals('neither', '', SemanticError(Format(Src, ['', ''])));
+  Err := SemanticError(Format(Src, ['overload;', '']));
+  AssertTrue('the override lacks it: ' + Err,
+    Pos('must be declared ''overload'' too', Err) >= 0);
+  Err := SemanticError(Format(Src, ['', 'overload;']));
+  AssertTrue('the base lacks it: ' + Err,
+    Pos('is not declared ''overload', Err) >= 0);
 end;
 
 initialization

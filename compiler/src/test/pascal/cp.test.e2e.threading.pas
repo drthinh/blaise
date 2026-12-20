@@ -46,6 +46,30 @@ type
     procedure TestRun_StringThreadVar_PerThreadAndBalanced;
     procedure TestRun_PerThreadAllocator_IndependentAllocs;
     procedure TestRun_AtomicARC_SharedObject_NoCorruption;
+    procedure TestRun_ClassRelease_UnretainedPairWhileDying_DestroysOnce;
+    { _WeakLoad reads a weak slot and retains the target as one step }
+    procedure TestRun_WeakLoad_LiveDeadAndDying;
+    procedure TestRun_WeakLoad_AgainstLastRelease_NeverSeesDestroyed;
+    { BUG-20261219-weak-read-race: a weak read in Pascal source -- into a
+      strong variable, as a receiver, of an interface, or of Self in a
+      [Weak Self] closure -- never yields an object being destroyed }
+    procedure TestRun_WeakReads_AgainstLastRelease_NeverSeeDestroyed;
+    procedure TestRun_WeakSelfClosure_AgainstLastRelease_NeverSeesDestroyed;
+    { a [Weak] field of a record follows the record through every copy and
+      move -- assignment (also to itself), parameters, results, fields,
+      static and dynamic arrays, SetLength, Copy, Insert, Delete, lists,
+      dictionaries, captured variables, exceptions -- and reads nil in each
+      once the target dies }
+    procedure TestRun_WeakRecordFields_FollowTheRecord;
+    { and every copy that goes drops exactly the reference it took }
+    procedure TestRun_WeakRecordFields_ReferencesBalance;
+    { a weak interface assigned on one thread and read on another: the
+      object and the interface table read always belong together }
+    procedure TestRun_WeakInterfacePair_NeverMixed;
+    { six threads create, release, weakly assign and read targets through
+      one set of slots: every read is alive, and at the end every slot is
+      nil and every target destroyed }
+    procedure TestRun_WeakSlotsSharedByThreads_Consistent;
   end;
 
 implementation
@@ -1121,6 +1145,901 @@ begin
   AssertTrue('compile+run', CompileAndRunWithRTL(SrcAtomicARC, Output, RCode));
   AssertEquals('exit code', 0, RCode);
   AssertEquals('stdout', 'ok' + LE, Output)
+end;
+
+procedure TE2EThreadingTests.TestRun_ClassRelease_UnretainedPairWhileDying_DestroysOnce;
+const
+  { BUG-20261219-classrelease-dying-race: the last release took the count
+    to 0 and only then parked it at CLASS_DYING, so another thread retaining
+    and releasing the instance through an [Unretained] pointer in between
+    took it 0 -> 1 -> 0 and destroyed it a second time.  The window is
+    held open deterministically: the release zeroes the instance's weak
+    slots before the destructor runs, and 100000 of them take a while.  The
+    slot registered last is zeroed first, so the poker sees it go nil while
+    the release is still inside the window, and makes its pair then.  The
+    destructor keeps the block alive until the poker is done with it. }
+  Src = '''
+    program cr;
+    uses SysUtils, Classes;
+    const
+      SLOTS = 100000;
+      PAIRS = 2000;
+    type
+      TTarget = class
+        destructor Destroy; override;
+      end;
+      THolder = class
+        [Weak] Ref: TTarget;
+      end;
+      TPoker = class(TThread)
+        procedure Execute; override;
+      end;
+    threadvar
+      GOnPoker: Boolean;
+    var
+      GTarget: TTarget;
+      [Unretained] GRaw: TTarget;
+      GWatch: THolder;
+      GReady, GDone: Boolean;
+      GDestroyed: Int32;
+      GHolders: array of THolder;
+    destructor TTarget.Destroy;
+    begin
+      Inc(GDestroyed);
+      if not GOnPoker then
+        while not GDone do ;
+      inherited Destroy();
+    end;
+    procedure TPoker.Execute;
+    var
+      L: TTarget;
+      I: Int;
+    begin
+      GOnPoker := True;
+      GReady := True;
+      while GWatch.Ref <> nil do ;
+      { a retain and release pair, repeated: the window is open for as long
+        as the release zeroes the slots, so a poker scheduled late on a
+        loaded machine still lands pairs inside it }
+      for I := 1 to PAIRS do
+      begin
+        L := GRaw;
+        L := nil;
+      end;
+      GDone := True;
+    end;
+    var
+      I: Int;
+      P: TPoker;
+    begin
+      GTarget := TTarget.Create();
+      GRaw := GTarget;
+      SetLength(GHolders, SLOTS);
+      for I := 0 to SLOTS - 1 do
+      begin
+        GHolders[I] := THolder.Create();
+        GHolders[I].Ref := GTarget;
+      end;
+      GWatch := THolder.Create();
+      GWatch.Ref := GTarget;
+      P := TPoker.Create(False);
+      while not GReady do ;
+      GTarget := nil;
+      P.WaitFor();
+      WriteLn('destroyed=', GDestroyed);
+    end.
+    ''';
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
+  AssertTrue('compile+run', CompileAndRunWithRTL(Src, Output, RCode));
+  AssertEquals('stdout', 'destroyed=1' + LE, Output);
+  AssertEquals('exit code', 0, RCode)
+end;
+
+procedure TE2EThreadingTests.TestRun_WeakLoad_LiveDeadAndDying;
+const
+  { _WeakLoad returns the target with a reference added, so it outlives its
+    last owner until released; nil once destroyed; and a weak slot assigned
+    an instance already being destroyed (from its own destructor) is left
+    nil, not pointing at the block about to be freed.  The slots are plain
+    pointers registered through _WeakAssign, as compiled code registers a
+    [Weak] one: the address of a [Weak] field cannot be taken. }
+  Src = '''
+    program wl;
+    type
+      TTarget = class
+        destructor Destroy; override;
+      end;
+      THolder = class
+        Ref: Pointer;
+      end;
+    function _WeakLoad(Slot: Pointer): Pointer; external name '_WeakLoad';
+    procedure _WeakAssign(Slot, Target: Pointer); external name '_WeakAssign';
+    procedure _ClassRelease(P: Pointer); external name '_ClassRelease';
+    var
+      GHolder, GLate: THolder;
+      GDestroyed: Int;
+    destructor TTarget.Destroy;
+    begin
+      Inc(GDestroyed);
+      _WeakAssign(@GLate.Ref, Pointer(Self));
+      inherited Destroy();
+    end;
+    var
+      T: TTarget;
+      P: Pointer;
+    begin
+      GHolder := THolder.Create();
+      GLate := THolder.Create();
+      WriteLn('empty ', _WeakLoad(@GHolder.Ref) = nil);
+      T := TTarget.Create();
+      _WeakAssign(@GHolder.Ref, Pointer(T));
+      P := _WeakLoad(@GHolder.Ref);
+      WriteLn('live ', P = Pointer(T));
+      T := nil;
+      WriteLn('held ', GDestroyed);
+      _ClassRelease(P);
+      WriteLn('released ', GDestroyed);
+      WriteLn('gone ', _WeakLoad(@GHolder.Ref) = nil);
+      WriteLn('late ', GLate.Ref = nil);
+    end.
+    ''';
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
+  AssertTrue('compile+run', CompileAndRunWithRTL(Src, Output, RCode));
+  AssertEquals('stdout',
+    'empty True' + LE + 'live True' + LE + 'held 0' + LE + 'released 1' + LE +
+    'gone True' + LE + 'late True' + LE, Output);
+  AssertEquals('exit code', 0, RCode)
+end;
+
+procedure TE2EThreadingTests.TestRun_WeakLoad_AgainstLastRelease_NeverSeesDestroyed;
+const
+  { One thread drops the last owner of an instance over and over; another
+    reads it through _WeakLoad.  A load that returned an instance must find
+    it alive for as long as it holds the reference it was given: the
+    destructor clears Magic, so a destroyed instance shows as 0. }
+  Src = '''
+    program wl2;
+    uses SysUtils, Classes;
+    const
+      ROUNDS = 200000;
+    type
+      TTarget = class
+        Magic: Int;
+        constructor Create();
+        destructor Destroy; override;
+      end;
+      THolder = class
+        Ref: Pointer;
+      end;
+      TReader = class(TThread)
+        procedure Execute; override;
+      end;
+    function _WeakLoad(Slot: Pointer): Pointer; external name '_WeakLoad';
+    procedure _WeakAssign(Slot, Target: Pointer); external name '_WeakAssign';
+    procedure _ClassRelease(P: Pointer); external name '_ClassRelease';
+    threadvar
+      GDestroyed: Int;
+    var
+      GOwner: TTarget;
+      GHolder: THolder;
+      GStop: Boolean;
+      GSeen, GBad, GReaderDestroyed: Int;
+    constructor TTarget.Create();
+    begin
+      Magic := 4660;
+    end;
+    destructor TTarget.Destroy;
+    begin
+      Magic := 0;
+      Inc(GDestroyed);
+      inherited Destroy();
+    end;
+    procedure TReader.Execute;
+    var
+      P: Pointer;
+      T: TTarget;
+      I: Int;
+    begin
+      while not GStop do
+      begin
+        P := _WeakLoad(@GHolder.Ref);
+        if P <> nil then
+        begin
+          T := TTarget(P);
+          for I := 1 to 50 do
+            if T.Magic <> 4660 then
+              Inc(GBad);
+          Inc(GSeen);
+          T := nil;
+          _ClassRelease(P);
+        end;
+      end;
+      GReaderDestroyed := GDestroyed;
+    end;
+    var
+      I: Int;
+      R: TReader;
+      N: TTarget;
+    begin
+      GHolder := THolder.Create();
+      GOwner := TTarget.Create();
+      _WeakAssign(@GHolder.Ref, Pointer(GOwner));
+      R := TReader.Create(False);
+      for I := 1 to ROUNDS do
+      begin
+        N := TTarget.Create();
+        _WeakAssign(@GHolder.Ref, Pointer(N));
+        GOwner := N;
+        N := nil;
+      end;
+      GStop := True;
+      R.WaitFor();
+      GOwner := nil;
+      WriteLn('bad=', GBad);
+      { the destructor runs on either thread: each counts its own }
+      WriteLn('destroyed=', GDestroyed + GReaderDestroyed, ' of ', ROUNDS + 1);
+    end.
+    ''';
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
+  AssertTrue('compile+run', CompileAndRunWithRTL(Src, Output, RCode));
+  AssertEquals('stdout', 'bad=0' + LE + 'destroyed=' + IntToStr(200001) +
+    ' of 200001' + LE, Output);
+  AssertEquals('exit code', 0, RCode)
+end;
+
+procedure TE2EThreadingTests.TestRun_WeakReads_AgainstLastRelease_NeverSeeDestroyed;
+const
+  { The main thread replaces the only owner of a target a million times;
+    a reader thread reads the weak fields that point at it.  Every read
+    that yields a target must find it alive while it is used: the
+    destructor clears Magic, so Bad() counts reads of a destroyed target.
+    Before the fix a weak read was a plain load then a retain, and the
+    reader crashed or counted bad reads. }
+  Src = '''
+    program wr1;
+    uses SysUtils, Classes;
+    const
+      ROUNDS = 1000000;
+    type
+      IProbe = interface
+        function Bad(): Int;
+      end;
+      TTarget = class(TObject, IProbe)
+        Magic: Int;
+        constructor Create();
+        destructor Destroy; override;
+        function Bad(): Int;
+      end;
+      THolder = class
+        [Weak] Ref: TTarget;
+        [Weak] RefI: IProbe;
+      end;
+      TReader = class(TThread)
+        procedure Execute; override;
+      end;
+    threadvar
+      GDestroyed: Int;
+    var
+      GOwner: TTarget;
+      GHolder: THolder;
+      GStop: Boolean;
+      GSeen, GBad, GReaderDestroyed: Int;
+    constructor TTarget.Create();
+    begin
+      Magic := 4660;
+    end;
+    destructor TTarget.Destroy;
+    begin
+      Magic := 0;
+      Inc(GDestroyed);
+      inherited Destroy();
+    end;
+    function TTarget.Bad(): Int;
+    var
+      I: Int;
+    begin
+      Result := 0;
+      if Self = nil then
+        Exit;
+      for I := 1 to 20 do
+        if Magic <> 4660 then
+          Inc(Result);
+    end;
+    procedure TReader.Execute;
+    var
+      T: TTarget;
+      I: IProbe;
+    begin
+      while not GStop do
+      begin
+        { a weak field read into a strong variable }
+        T := GHolder.Ref;
+        if T <> nil then
+        begin
+          Inc(GBad, T.Bad());
+          Inc(GSeen);
+        end;
+        T := nil;
+        { a weak field read as a method receiver }
+        Inc(GBad, GHolder.Ref.Bad());
+        { a weak interface field read }
+        I := GHolder.RefI;
+        if I <> nil then
+          Inc(GBad, I.Bad());
+        I := nil;
+      end;
+      GReaderDestroyed := GDestroyed;
+    end;
+    var
+      I: Int;
+      R: TReader;
+      N: TTarget;
+    begin
+      GHolder := THolder.Create();
+      GOwner := TTarget.Create();
+      GHolder.Ref := GOwner;
+      GHolder.RefI := GOwner;
+      R := TReader.Create(False);
+      for I := 1 to ROUNDS do
+      begin
+        N := TTarget.Create();
+        GHolder.Ref := N;
+        GHolder.RefI := N;
+        GOwner := N;
+        N := nil;
+      end;
+      GStop := True;
+      R.WaitFor();
+      GOwner := nil;
+      WriteLn('bad=', GBad);
+      WriteLn('destroyed=', GDestroyed + GReaderDestroyed, ' of ', ROUNDS + 1);
+    end.
+    ''';
+var
+  Output: string;
+  RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
+  AssertTrue('compile+run', CompileAndRunWithRTL(Src, Output, RCode));
+  AssertEquals('output',
+    'bad=0' + LE + 'destroyed=1000001 of 1000001' + LE, Output);
+  AssertEquals('exit code', 0, RCode)
+end;
+
+procedure TE2EThreadingTests.TestRun_WeakSelfClosure_AgainstLastRelease_NeverSeesDestroyed;
+const
+  { A reader thread calls [Weak Self] probes while the main thread drops
+    their targets one by one.  The probe holds Self for the call, so it
+    sees a live target or none.  Before the fix the thunk read Self from
+    its environment without retaining it, and counted bad reads. }
+  Src = '''
+    program wr2;
+    uses SysUtils, Classes;
+    const
+      COUNT = 20000;
+    type
+      TProbe = reference to function: Int;
+      TTarget = class
+        Magic: Int;
+        constructor Create();
+        destructor Destroy; override;
+        function MakeProbe(): TProbe;
+      end;
+      TReader = class(TThread)
+        procedure Execute; override;
+      end;
+    var
+      GProbes: array of TProbe;
+      GTargets: array of TTarget;
+      GCur: Int;
+      GStop: Boolean;
+      GBad: Int;
+    constructor TTarget.Create();
+    begin
+      Magic := 4660;
+    end;
+    destructor TTarget.Destroy;
+    begin
+      Magic := 0;
+      inherited Destroy();
+    end;
+    function TTarget.MakeProbe(): TProbe;
+    begin
+      { [Weak Self]: the probe must not keep its target alive, and must see a
+        live target or none }
+      Result := function [Weak Self]: Int
+        var
+          I: Int;
+        begin
+          Result := 0;
+          if Self = nil then
+            Exit;
+          for I := 1 to 20 do
+            if Magic <> 4660 then
+              Inc(Result);
+        end;
+    end;
+    procedure TReader.Execute;
+    var
+      P: TProbe;
+    begin
+      while not GStop do
+      begin
+        P := GProbes[GCur];
+        Inc(GBad, P());
+      end;
+    end;
+    var
+      I, J: Int;
+      R: TReader;
+    begin
+      SetLength(GProbes, COUNT);
+      SetLength(GTargets, COUNT);
+      for I := 0 to COUNT - 1 do
+      begin
+        GTargets[I] := TTarget.Create();
+        GProbes[I] := GTargets[I].MakeProbe();
+      end;
+      R := TReader.Create(False);
+      for I := 0 to COUNT - 1 do
+      begin
+        GCur := I;
+        for J := 1 to 200 do ;
+        GTargets[I] := nil;
+      end;
+      GStop := True;
+      R.WaitFor();
+      WriteLn('bad=', GBad);
+    end.
+    ''';
+var
+  Output: string;
+  RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
+  AssertTrue('compile+run', CompileAndRunWithRTL(Src, Output, RCode));
+  AssertEquals('output', 'bad=0' + LE, Output);
+  AssertEquals('exit code', 0, RCode)
+end;
+
+procedure TE2EThreadingTests.TestRun_WeakRecordFields_FollowTheRecord;
+const
+  Src = '''
+    program wrf;
+    uses SysUtils, Generics.Collections;
+    type
+      INamed = interface
+        function Named(): string;
+      end;
+      TNode = class(TObject, INamed)
+        Name: string;
+        constructor Create(const S: string);
+        destructor Destroy; override;
+        function Named(): string;
+      end;
+      TInner = record
+        [Weak] W: TNode;
+        [Weak] I: INamed;
+        S: string;
+      end;
+      TRec = record
+        N: Int32;
+        In1: TInner;
+        Arr: array[0..1] of TInner;
+      end;
+      TGRec<T> = record
+        [Weak] G: T;
+      end;
+      THolder = class
+        R: TRec;
+        A: array[0..2] of TRec;
+      end;
+      TFn = reference to function(): string;
+    constructor TNode.Create(const S: string); begin Name := S end;
+    destructor TNode.Destroy; begin WriteLn('-', Name) end;
+    function TNode.Named(): string; begin Result := Name end;
+    function Show(const R: TRec): string;
+    var
+      N: TNode;
+      I: INamed;
+    begin
+      Result := '';
+      N := R.In1.W;
+      if N <> nil then Result := Result + N.Name else Result := Result + '.';
+      I := R.In1.I;
+      if I <> nil then Result := Result + I.Named() else Result := Result + '.';
+      N := R.Arr[1].W;
+      if N <> nil then Result := Result + N.Name else Result := Result + '.';
+      if R.Arr[1].I = nil then Result := Result + '.' else Result := Result + '+';
+      if R.In1.W = nil then Result := Result + '.' else Result := Result + '+';
+    end;
+    function Make(N: TNode): TRec;
+    begin
+      Result.In1.W := N;
+      Result.In1.I := N;
+      Result.Arr[1].W := N;
+      Result.Arr[1].I := N;
+      Result.In1.S := N.Name;
+    end;
+    function Same(const R: TRec): TRec;
+    begin
+      Result := R;
+    end;
+    function ByValue(R: TRec): string;
+    begin
+      R.N := 1;
+      Result := Show(R);
+    end;
+    function Captured(R: TRec): TFn;
+    begin
+      Result := function(): string begin Result := Show(R) end;
+    end;
+    procedure Fails(const R: TRec);
+    var
+      L: TRec;
+    begin
+      L := R;
+      raise Exception.Create(Show(L));
+    end;
+    procedure Run();
+    var
+      N: TNode;
+      R, R2: TRec;
+      H: THolder;
+      D, D2: array of TRec;
+      L: TList<TRec>;
+      M: TDictionary<string, TRec>;
+      F: TFn;
+      P: ^TRec;
+      G, G2: TGRec<TNode>;
+      I: Int32;
+    begin
+      N := TNode.Create('n');
+      R := Make(N);
+      R := R;
+      R2 := Same(R);
+      R2 := R2;
+      H := THolder.Create();
+      H.R := R2;
+      H.A[1] := H.R;
+      H.A[2] := Make(N);
+      SetLength(D, 1);
+      D[0] := H.A[1];
+      for I := 2 to 300 do
+      begin
+        SetLength(D, I);
+        D[I - 1] := D[I - 2];
+      end;
+      D2 := Copy(D, 10, 5);
+      Insert(D2, D2, 2);
+      Delete(D2, 0, 1);
+      SetLength(D, 200);
+      L := TList<TRec>.Create();
+      M := TDictionary<string, TRec>.Create();
+      for I := 0 to 99 do
+      begin
+        L.Add(D[I]);
+        M.Add(IntToStr(I), L[I]);
+      end;
+      L.Delete(0);
+      M.Remove('3');
+      F := Captured(R);
+      New(P);
+      P^ := R;
+      G.G := N;
+      G2 := G;
+      try
+        Fails(R);
+      except
+        on E: Exception do WriteLn('raised ', E.Message);
+      end;
+      WriteLn(Show(R), ' ', Show(R2), ' ', Show(H.R), ' ', Show(H.A[1]), ' ',
+        Show(H.A[2]), ' ', Show(D[0]), ' ', Show(D[199]), ' ', Show(D2[8]),
+        ' ', Show(L[98]), ' ', Show(M['99']), ' ', F(), ' ', ByValue(R), ' ',
+        Show(P^), ' ', G2.G.Name);
+      N := nil;
+      WriteLn(Show(R), ' ', Show(R2), ' ', Show(H.R), ' ', Show(H.A[1]), ' ',
+        Show(H.A[2]), ' ', Show(D[0]), ' ', Show(D[199]), ' ', Show(D2[8]),
+        ' ', Show(L[98]), ' ', Show(M['99']), ' ', F(), ' ', ByValue(R), ' ',
+        Show(P^), ' ', G2.G = nil);
+      { the same slots serve a new target }
+      N := TNode.Create('m');
+      H.R.In1.W := N;
+      R := H.R;
+      WriteLn(Show(R), ' ', Show(R2));
+      Dispose(P);
+    end;
+    begin
+      Run();
+      WriteLn('done');
+    end.
+    ''';
+var
+  Live, Dead: string;
+  I: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
+  Live := '';
+  Dead := '';
+  for I := 1 to 13 do
+  begin
+    Live := Live + 'nnn++ ';
+    Dead := Dead + '..... ';
+  end;
+  AssertRTLRunsOnAll(Src, 'raised nnn++' + LE + Live + 'n' + LE + '-n' + LE +
+    Dead + 'True' + LE + 'm...+ .....' + LE + '-m' + LE + 'done' + LE, 0);
+end;
+
+procedure TE2EThreadingTests.TestRun_WeakRecordFields_ReferencesBalance;
+const
+  { The word of a weak slot is its box, whose count of slots is the Int32 at
+    +24 (runtime.weak).  A copy that took no reference, or a lost one, shows
+    in the count once the copies have gone. }
+  Src = '''
+    program wrb;
+    uses SysUtils, Generics.Collections;
+    type
+      TRec = record
+        [Weak] W: TObject;
+        S: string;
+      end;
+      TFn = reference to function(): Int32;
+    var
+      GRec: TRec;
+    function Refs(): Int32;
+    var
+      Slot: ^Pointer;
+      Count: ^Int32;
+    begin
+      Slot := Pointer(@GRec);
+      Count := Slot^ + 24;
+      Result := Count^;
+    end;
+    function Pass(R: TRec): TRec;
+    begin
+      Result := R;
+    end;
+    function Keep(R: TRec): TFn;
+    begin
+      Result := function(): Int32 begin Result := Length(R.S) end;
+    end;
+    procedure Copies();
+    var
+      R, R2: TRec;
+      SA, SB: array[0..3] of TRec;
+      D, D2: array of TRec;
+      L: TList<TRec>;
+      M: TDictionary<Int32, TRec>;
+      F: TFn;
+      I: Int32;
+    begin
+      R := GRec;
+      R := R;
+      WriteLn('one copy ', Refs());
+      R2 := Pass(Pass(R));
+      SA[2] := R2;
+      SB := SA;
+      SB := SB;
+      WriteLn('four ', Refs());
+      L := TList<TRec>.Create();
+      M := TDictionary<Int32, TRec>.Create();
+      for I := 0 to 49 do
+      begin
+        SetLength(D, I + 1);
+        D[I] := SB[2];
+        L.Add(D[I]);
+        M.Add(I, R);
+      end;
+      WriteLn('and 150 ', Refs());
+      D2 := D;
+      SetLength(D2, 30);
+      WriteLn('and 30 ', Refs());
+      Insert(Copy(D2, 0, 3), D2, 1);
+      Delete(D2, 5, 10);
+      D2 := D2 + D;
+      F := Keep(R);
+      WriteLn('closure ', F());
+      L.Clear();
+      M.Clear();
+      try
+        R2 := Pass(R);
+        raise Exception.Create('x');
+      except
+        on E: Exception do WriteLn('caught');
+      end;
+    end;
+    var
+      O: TObject;
+    begin
+      O := TObject.Create();
+      GRec.W := O;
+      GRec.S := 'abc';
+      WriteLn('start ', Refs());
+      Copies();
+      WriteLn('end ', Refs());
+      Copies();
+      WriteLn('end ', Refs());
+    end.
+    ''';
+var
+  Round: string;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
+  Round := 'one copy 2' + LE + 'four 5' + LE + 'and 150 155' + LE +
+    'and 30 185' + LE + 'closure 3' + LE + 'caught' + LE + 'end 1' + LE;
+  AssertRTLRunsOnAll(Src, 'start 1' + LE + Round + Round, 0);
+end;
+
+procedure TE2EThreadingTests.TestRun_WeakInterfacePair_NeverMixed;
+const
+  { TA and TB answer Right() from their own Kind: the interface table of one
+    with the object of the other answers False.  Two separate loads mixed
+    most of the pairs read. }
+  Src = '''
+    program wip;
+    uses Classes, Sync.Atomics;
+    type
+      IKind = interface
+        function Right(): Boolean;
+      end;
+      TA = class(TObject, IKind)
+        Kind: Int32;
+        function Right(): Boolean;
+      end;
+      TB = class(TObject, IKind)
+        Kind: Int32;
+        function Right(): Boolean;
+      end;
+      THolder = class
+        [Weak] W: IKind;
+      end;
+      TWriter = class(TThread)
+        procedure Execute; override;
+      end;
+    var
+      GH: THolder;
+      GA: TA;
+      GB: TB;
+      [Weak] GW: IKind;
+      GStop: TAtomicInt32;
+    function TA.Right(): Boolean; begin Result := Kind = 1; end;
+    function TB.Right(): Boolean; begin Result := Kind = 2; end;
+    procedure TWriter.Execute;
+    begin
+      while GStop.Load(moAcquire) = 0 do
+      begin
+        GH.W := GA;
+        GW := GB;
+        GH.W := GB;
+        GW := GA;
+      end;
+    end;
+    var
+      T: TWriter;
+      I, Bad: Int32;
+      K: IKind;
+    begin
+      GA := TA.Create();
+      GA.Kind := 1;
+      GB := TB.Create();
+      GB.Kind := 2;
+      GH := THolder.Create();
+      T := TWriter.Create(False);
+      for I := 1 to 300000 do
+      begin
+        K := GH.W;
+        if (K <> nil) and not K.Right() then
+          Bad := Bad + 1;
+        K := GW;
+        if (K <> nil) and not K.Right() then
+          Bad := Bad + 1;
+      end;
+      GStop.Store(1, moRelease);
+      T.WaitFor();
+      WriteLn('mixed=', Bad);
+    end.
+    ''';
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
+  AssertTrue('compile+run', CompileAndRunWithRTL(Src, Output, RCode));
+  AssertEquals('stdout', 'mixed=0' + LE, Output);
+  AssertEquals('exit code', 0, RCode);
+end;
+
+procedure TE2EThreadingTests.TestRun_WeakSlotsSharedByThreads_Consistent;
+const
+  { A load that yields a target must find its Tag: the destructor clears it.
+    The slots are shared, so threads race to assign the same one, to move it
+    between targets, and to release the targets it names. }
+  Src = '''
+    program wss;
+    uses Classes, Sync.Atomics;
+    const
+      SLOTS = 64;
+    type
+      TN = class
+        Tag: Int32;
+        destructor Destroy; override;
+      end;
+      THolder = class
+        [Weak] W: TN;
+      end;
+      TWork = class(TThread)
+        Seed: Int32;
+        procedure Execute; override;
+      end;
+    var
+      GH: array[0..SLOTS - 1] of THolder;
+      GBad, GLive: TAtomicInt32;
+    destructor TN.Destroy;
+    begin
+      Tag := 0;
+      GLive.FetchSub(1);
+    end;
+    procedure TWork.Execute;
+    var
+      I: Int32;
+      Mine: array[0..15] of TN;
+      R: TN;
+      X: UInt32;
+    begin
+      X := UInt32(Seed);
+      for I := 1 to 200000 do
+      begin
+        X := (X * 1103515245 + 12345) and $7FFFFFFF;
+        case (X shr 16) and 3 of
+          0:
+            begin
+              GLive.FetchAdd(1);
+              R := TN.Create();
+              R.Tag := 7;
+              Mine[(X shr 8) and 15] := R;
+            end;
+          1: GH[(X shr 9) and 63].W := Mine[(X shr 20) and 15];
+          2:
+            begin
+              R := GH[(X shr 9) and 63].W;
+              if (R <> nil) and (R.Tag <> 7) then
+                GBad.FetchAdd(1);
+            end;
+          3: Mine[(X shr 8) and 15] := nil;
+        end;
+        R := nil;
+      end;
+    end;
+    var
+      T: array[0..5] of TWork;
+      I, Left: Int32;
+    begin
+      for I := 0 to SLOTS - 1 do
+        GH[I] := THolder.Create();
+      for I := 0 to 5 do
+      begin
+        T[I] := TWork.Create(True);
+        T[I].Seed := I * 7919 + 1;
+        T[I].Start();
+      end;
+      for I := 0 to 5 do
+        T[I].WaitFor();
+      for I := 0 to SLOTS - 1 do
+        if GH[I].W <> nil then
+          Left := Left + 1;
+      WriteLn('bad=', GBad.Load(), ' left=', Left, ' live=', GLive.Load());
+    end.
+    ''';
+var Output: string; RCode: Int;
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
+  AssertTrue('compile+run', CompileAndRunWithRTL(Src, Output, RCode));
+  AssertEquals('stdout', 'bad=0 left=0 live=0' + LE, Output);
+  AssertEquals('exit code', 0, RCode);
 end;
 
 initialization

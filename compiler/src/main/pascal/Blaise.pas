@@ -90,7 +90,7 @@ begin
   WriteLn('Windows x64 SDK & Extensions - Nguyễn Đức Thịnh (dr.nguyenducthinh@gmail.com)');
   {$ELSE}
   WriteLn('Blaise Compiler v', Version);
-  WriteLn('Copyright (c) 2026 Graeme Geldenhuys');
+  WriteLn('Copyright (c) 2026 Graeme Geldenhuys and contributors');
   {$ENDIF}
 end;
 

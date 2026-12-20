@@ -276,6 +276,18 @@ type
                                    _pendrel slots are zeroed at entry }
     FIndirectSlot: string;       { VIRT_INDIRECT: frame slot holding the
                                    address of the procedural value to call }
+    { A constructor call whose instance EmitCall allocates once the
+      arguments are evaluated (EmitCtorBodyCall sets these, EmitCall takes
+      them on entry): FCtorAllocPending; FCtorAllocClass, the class to
+      allocate, or nil for a class reference whose typeinfo value sits in
+      the receiver's place; FCtorAllocSym, its mangled name; FCtorAllocLine,
+      the leak tracker's line; FCtorAllocSlot, the frame slot the unwind
+      tables cover while the constructor runs. }
+    FCtorAllocPending: Boolean;
+    FCtorAllocClass: TRecordTypeDesc;
+    FCtorAllocSym: string;
+    FCtorAllocLine: Int;
+    FCtorAllocSlot: string;
     FJArgN: Int;             { counter for '__jarg_<n>' jumbo-set
                                    argument snapshots }
     { Rec.Arr[I] := V on a dynamic-array field: the statement whose index
@@ -432,7 +444,23 @@ type
     function OpndSlot(AIdx: Int): string;
     function UnwStrOpndOpen(AExpr: TASTExpr; const ASlot: string): Int;
     procedure UnwStrOpndClose(var AHandle: Int);
-    procedure EmitCtorBodyCall(AMethod: TMethodDecl; AArgs: TObjectList);
+    { Construct an instance and run constructor AMethod on it with AArgs.
+      The arguments are evaluated first and the instance allocated only
+      then, just before the call, so an argument that raises leaves no
+      instance whose constructor never ran for the unwind walk to destroy
+      (BUG-20261219-unwind-stale-temp).  AClass <> nil: allocate that class
+      (ASym its mangled name); AClass = nil: x0 holds a class reference's
+      typeinfo value, built by _ClassCreate.  The new instance, holding the
+      call's owned reference, is left in x0. }
+    procedure EmitCtorBodyCall(AMethod: TMethodDecl; AArgs: TObjectList;
+      AClass: TRecordTypeDesc; const ASym: string; ALine: Int);
+    { x0 := a new instance of AClass at refcount 1, vtable installed and
+      registered with the leak tracker }
+    procedure EmitStaticClassAlloc(AClass: TRecordTypeDesc; const ASym: string;
+      ALine: Int);
+    { x0 := a new instance built by _ClassCreate from the typeinfo value in
+      x0, registered with the leak tracker }
+    procedure EmitDynamicClassCreate(ALine: Int);
     { TObject.AfterConstruction on the new instance in x0, left there.
       ADynamic: the runtime class is not known here (a class reference),
       so the call goes through the instance's vtable; otherwise AClass IS
@@ -466,6 +494,8 @@ type
     { Re-widen a NARROW variable's slot after a callee wrote only the declared
       width into it through a var/out parameter.  See the call site in EmitCall. }
     procedure EmitNormaliseNarrowSlot(const AName: string; AType: TTypeDesc);
+    { re-extend x0, read 64-bit from a slot, from AType's width and sign }
+    procedure EmitWidenNarrowX0(AType: TTypeDesc);
     { Address of a variable's storage (record base / slot address). }
     procedure EmitSlotAddr(const AReg, AName: string);
     procedure PromoLoopEnter();
@@ -518,9 +548,13 @@ type
     procedure EmitFatPtrAssign(AAsgn: TAssignment);
     function  IsFatLValue(AExpr: TASTExpr): Boolean;
     procedure EmitLValueAddrToX0(AExpr: TASTExpr);
+    { x0 := the object a [Weak] slot names (IsWeakSlotRead), read through
+      _WeakLoad and held to the end of the statement; nil when the slot is
+      empty or its object is being destroyed. }
+    procedure EmitWeakLoadToX0(AExpr: TASTExpr);
     function  IsStaticArrayValueCast(AExpr: TASTExpr): Boolean;
     procedure EmitStrByteAddrToX0(AIndex: TASTExpr; AStrSlot: TASTExpr;
-      ACharField: TFieldAccessExpr);
+      ACharField: TFieldAccessExpr; ABorrowed: Boolean);
     procedure EmitFatPairToX0X1(AExpr: TASTExpr; ATarget: TTypeDesc);
     function  EmitFatSourceAddrToX0(AExpr: TASTExpr; ATarget: TTypeDesc): Boolean;
     procedure EmitForInArrayBase(AStmt: TForInStmt; const ATmp: string);
@@ -915,6 +949,8 @@ type
     { x0 := Copy(A[, Index[, Count]]) / A + B on dynamic arrays: a fresh
       rc=1 array (_DynArrayCopy / _DynArrayConcat) }
     procedure EmitDynArrayCopyCall(ACall: TFuncCallExpr);
+    { x0 := a new dynamic array of an array constant's elements (ADR-0151) }
+    procedure EmitArrayConstCopy(ACall: TFuncCallExpr);
     procedure EmitDynArrayConcat(ABin: TBinaryExpr);
     { Delete(A, I, N) / Insert(Src, A, I) on a dynamic array: A :=
       _DynArrayDelete / _DynArrayInsert(A, ...), through A's address }
@@ -938,6 +974,11 @@ type
     procedure EmitUnitSection(AUnit: TUnit; AStmts: TObjectList;
       const ASym: string; ARegistry: TStringList; AReleaseUnit: TUnit);
     procedure EmitUnitGlobalReleases(ABlock: TBlock);
+    { The program's teardown routine (PROG_TEARDOWN_SYM), in REVERSE
+      initialisation order: the main thread's threadvars, the program's
+      globals, each unit's final last initialised first, then the generic
+      static slots.  Called from EmitProgram after main. }
+    procedure EmitProgramTeardown;
     function  ClassPrefixOwner(const AOwner: string): string;
     function  PropAccessorSym(const AOwnerType: string; AOwnerDesc: TTypeDesc;
       const AMethod: string): string;
@@ -1029,6 +1070,9 @@ type
     function  EmitIntfPairToX0X1(AExpr: TASTExpr; AIntfType: TTypeDesc): Boolean;
     function  NewFretSlot: string;
     procedure EmitAggCallScalarToX0(AExpr: TASTExpr);
+    { Store the (obj, itab) pair on top of the stack (left there) into the
+      [Weak] interface slot x0 addresses. }
+    procedure EmitWeakPairAssign();
     { Store an interface value into the 16-byte (obj, itab) pair at
       [base + AOff], the base on TOP of the stack (consumed). }
     procedure EmitIntfStoreStacked(AOff: Int; AValueExpr: TASTExpr;
@@ -1083,8 +1127,10 @@ type
     procedure ArcPushNestedBase(AOffset: Int;
                                 const ABaseReg: string); override;
     procedure ArcPopNestedBase; override;
-    procedure EmitWeakClearAt(AOffset: Int;
-                              const ABaseReg: string); override;
+    procedure EmitWeakReleaseAt(AOffset: Int; const ABaseReg: string;
+                                AZero: Boolean); override;
+    procedure EmitWeakRetainAt(AOffset: Int;
+                               const ABaseReg: string); override;
     procedure EmitReleaseSlotAt(AType: TTypeDesc; AOffset: Int;
                                 const ABaseReg: string;
                                 AZero: Boolean); override;
@@ -1806,8 +1852,13 @@ begin
   if (not IE.IsGlobal) and (IE.ParamMode = pmNone) and
      (IE.ImplicitFieldInfo = nil) and not Self.IsCaptured(IE.Name) then
     { Plain non-captured local: the frame's own reference outlives the call,
-      UNLESS a var/out string sibling param can free it mid-call (F(L, L)). }
-    Exit(APinPlain);
+      UNLESS a var/out string sibling param can free it mid-call (F(L, L)),
+      or something besides its slot can reach it: a local whose address
+      escapes (@L, or a var/out argument anywhere in the routine) can be
+      rewritten before the callee's entry retain, as in F(L, G(L)) with G's
+      out param.  x86-64's ConstStrShape pins the same set
+      (FConstArgUnsafe). }
+    Exit(APinPlain or (FAppendReach.IndexOf(IE.Name) >= 0));
   { global, const/by-value/var param read, implicit-Self field, captured
     local — aliasable; the frame does not guarantee liveness across the call. }
   Result := True;
@@ -1943,22 +1994,79 @@ end;
   releases its instance, running the destructor on the partly built object
   (D2).  The +1 is the constructor call's own, so nothing else releases it
   on that path. }
+procedure TArm64Backend.EmitStaticClassAlloc(AClass: TRecordTypeDesc;
+  const ASym: string; ALine: Int);
+begin
+  { Allocate, install the vtable, and take the constructor call's OWNED
+    reference before the body runs (ArcExprOwnsRef reports a constructor
+    call as owning, so the consumer takes it over): an instance under
+    construction is never at refcount 0, which a retain/release pair in
+    the body -- Self captured by a closure, handed to a worker thread --
+    would otherwise take back to 0 and free.  x86-64 does the same. }
+  EmitIntLiteral('x0', AClass.TotalSize());
+  Self.Emit(Format(#9'adrp x1, %s@PAGE', [FieldCleanupSym(ASym)]));
+  Self.Emit(Format(#9'add x1, x1, %s@PAGEOFF', [FieldCleanupSym(ASym)]));
+  EmitCallSym('_ClassAlloc');
+  if AClass.HasVTable() then
+  begin
+    Self.Emit(Format(#9'adrp x9, %s@PAGE', [VtableSym(ASym)]));
+    Self.Emit(Format(#9'add x9, x9, %s@PAGEOFF', [VtableSym(ASym)]));
+    Self.Emit(#9'str x9, [x0]');
+  end;
+  EmitPushX0();
+  EmitCallSym('_ClassAddRef');      { the call's owned reference }
+  EmitPopTo('x0');
+  EmitLeakTrackerRegister('', TypeinfoSym(ASym), ALine);
+end;
+
+procedure TArm64Backend.EmitDynamicClassCreate(ALine: Int);
+begin
+  if FDebugMode then
+  begin
+    { keep the typeinfo VALUE for the leak tracker's class name }
+    EmitPushX0();
+    EmitCallSym('_ClassCreate');
+    EmitPopTo('x9');
+    EmitLeakTrackerRegister('x9', '', ALine);
+  end
+  else
+    EmitCallSym('_ClassCreate');
+end;
+
 procedure TArm64Backend.EmitCtorBodyCall(AMethod: TMethodDecl;
-  AArgs: TObjectList);
+  AArgs: TObjectList; AClass: TRecordTypeDesc; const ASym: string;
+  ALine: Int);
 var
   Slot, Lbl: string;
   Off, H: Int;
 begin
+  { The receiver's place holds the typeinfo value (a class reference) or
+    nothing yet; the covered slot holds nil until EmitCall allocates, so a
+    raise among the arguments releases nothing. }
   Slot := OpndSlot(FOpndTop);
   FOpndTop := FOpndTop + 1;
-  EmitStoreSlot('x0', Slot);
+  if AClass = nil then
+    EmitPushX0()
+  else
+  begin
+    Self.Emit(#9'mov x0, xzr');
+    EmitPushX0();
+  end;
+  EmitStoreSlot('xzr', Slot);
   H := -1;
   if (FUnw <> nil) and FFrame.TryGetValue(Slot, Off) then
   begin
     H := FUnw.OpenRange(UNW_CLASS, -Off, 0, 0, False, Lbl);
     if Lbl <> '' then Self.Emit(Lbl + ':');
   end;
-  EmitMethodCallCommon(AMethod, 'Create', AArgs);
+  FCtorAllocPending := True;
+  FCtorAllocClass := AClass;
+  FCtorAllocSym := ASym;
+  FCtorAllocLine := ALine;
+  FCtorAllocSlot := Slot;
+  { EmitCall takes the pending allocation on entry and checks it was
+    emitted before it returns }
+  EmitCall(AMethod, 'Create', AArgs, '', True, AMethod.VTableSlot);
   UnwStrOpndClose(H);
   EmitLoadSlot('x0', Slot);
   FOpndTop := FOpndTop - 1;
@@ -2926,7 +3034,7 @@ begin
   if (AFld.TypeDesc.Kind = tyClass) and (AFld.IsUnretained or AFld.IsWeak) then
   begin
     { a NON-OWNING field takes no reference and drops none: a plain store
-      ([Unretained]) or the weak-table registration ([Weak]).  An owned +1
+      ([Unretained]) or the weak box ([Weak]).  An owned +1
       value (a call result) has no other owner, so it is released once the
       store is done (x86-64 / QBE parity). }
     Self.EmitExprToX0(AValueExpr);
@@ -3775,6 +3883,19 @@ begin
   end;
 end;
 
+procedure TArm64Backend.EmitWeakLoadToX0(AExpr: TASTExpr);
+begin
+  { A plain load and a retain are two steps: the object's last owner, on
+    another thread, can free it in between, and the retain then lands on
+    freed memory.  _WeakLoad does both under a lock that the releasing thread
+    takes to empty the weak box before it frees the block, and hands over a
+    reference the statement end releases
+    (BUG-20261219-weak-read-race). }
+  EmitLValueAddrToX0(AExpr);
+  EmitCallSym('_WeakLoad');
+  DeferNativeClassRelease();
+end;
+
 function TArm64Backend.IsStaticArrayValueCast(AExpr: TASTExpr): Boolean;
 begin
   { TArr(X) -- a type cast (no routine behind the call) to a static array
@@ -3793,20 +3914,32 @@ begin
 end;
 
 procedure TArm64Backend.EmitStrByteAddrToX0(AIndex: TASTExpr;
-  AStrSlot: TASTExpr; ACharField: TFieldAccessExpr);
+  AStrSlot: TASTExpr; ACharField: TFieldAccessExpr; ABorrowed: Boolean);
 begin
   { x0 := @S[I] -- the address of one byte of a string variable / field.  A
     pointer handed out may be written through, so the string is made unique
     in its own slot first (copy-on-write, as S[I] := B does): a literal-backed
     or shared string would otherwise be modified for every holder, or hit
     read-only memory.  The slot is the string variable (AStrSlot) or, for the
-    folded Rec.S[I] form, the field itself (ACharField). }
+    folded Rec.S[I] form, the field itself (ACharField).
+    A BORROWED slot (ABorrowed: a const parameter's, or a field of a const
+    record parameter) owns no reference: making it unique would release
+    the caller's reference and leave the copy to leak, so the address is
+    taken in the string as it is (BUG-20261217-const-string-byte-addr). }
   Self.EmitExprToX0(AIndex);
   EmitPushX0();                                  { [sp] = index }
   if ACharField <> nil then
     EmitRecFieldAddrToX0(ACharField)             { the field's slot }
   else
     EmitLValueAddrToX0(AStrSlot);                { the variable's slot }
+  if ABorrowed then
+  begin
+    Self.Emit(#9'ldr x0, [x0]');                 { the string, not copied }
+    EmitPopTo('x1');
+    EmitDynIndexCheck('x0', 'x1');               { ADR-0145 }
+    Self.Emit(#9'add x0, x0, x1');
+    Exit;
+  end;
   Self.Emit(#9'str x19, [sp, #-16]!');
   Self.Emit(#9'mov x19, x0');
   Self.Emit(#9'ldr x0, [x19]');
@@ -4267,7 +4400,15 @@ begin
   begin
     { thunk from a method body: materialise the real Self slot from the env
       field (Self is never reassigned -- snapshot = by-ref) }
-    if ADecl.EnvCaptured.IndexOf('Self') >= 0 then
+    if ThunkHoldsWeakSelf(ADecl) then
+    begin
+      { [Weak Self]: the receiver, or nil once it is gone, held for the
+        call -- the epilogue releases it (FrameSlotInventory) }
+      EmitLoadSlot('x0', '_cap_Self');
+      EmitCallSym('_WeakLoad');
+      EmitStoreSlot('x0', 'Self');
+    end
+    else if ADecl.EnvCaptured.IndexOf('Self') >= 0 then
     begin
       EmitLoadSlot('x9', '_cap_Self');
       Self.Emit(#9'ldr x0, [x9]');
@@ -4281,9 +4422,9 @@ begin
   begin
     if Env.FindField('Self').IsWeak then
     begin
-      { [Weak Self]: the env field is registered in the weak table -- no
-        reference held, nil'd when the receiver dies (the env cleanup
-        deregisters it); x86-64 parity }
+      { [Weak Self]: the env field is a weak reference: the receiver is not
+        held, and reads nil once it dies (the env cleanup drops it);
+        x86-64 parity }
       EmitLoadSlot('x0', '_cap_Self');
       EmitLoadSlot('x1', 'Self');
       EmitCallSym('_WeakAssign');
@@ -4422,6 +4563,17 @@ begin
   Self.Emit(#9'add sp, sp, #32');
   EmitDynArrayRtlCall('_DynArrayCopy',
     TDynArrayTypeDesc(ACall.ResolvedType).ElementType, 'x3', 'x4');
+end;
+
+procedure TArm64Backend.EmitArrayConstCopy(ACall: TFuncCallExpr);
+var
+  Src: TASTExpr;
+begin
+  Src := TASTExpr(ACall.Args.Items[0]);
+  Self.EmitExprToX0(Src);                             { the data's address }
+  EmitIntLiteral('x1', TStaticArrayTypeDesc(Src.ResolvedType).HighBound + 1);
+  EmitDynArrayRtlCall('_DynArrayFromElems',
+    TDynArrayTypeDesc(ACall.ResolvedType).ElementType, 'x2', 'x3');
 end;
 
 procedure TArm64Backend.EmitDynArrayConcat(ABin: TBinaryExpr);
@@ -5257,6 +5409,8 @@ begin
       CVStore.Name := AStmt.ClassVarEmitName;
       CVStore.IsGlobal := True;
       CVStore.ResolvedLhsType := AStmt.ClassVarLhsType;
+      CVStore.IsWeakLhs := AStmt.ClassVarIsWeak;
+      CVStore.IsUnretainedLhs := AStmt.ClassVarIsUnretained;
       CVStore.Expr := AStmt.Expr;
       EmitAssignment(CVStore);
     finally
@@ -6370,6 +6524,30 @@ begin
     EmitIndexCheck(TFuncCallExpr(AExpr));
     Exit;
   end;
+  if IsWeakSlotRead(AExpr) then
+  begin
+    { a [Weak] variable or field: its object, or nil (the obj half of a weak
+      interface) }
+    EmitWeakLoadToX0(AExpr);
+    Exit;
+  end;
+  if WeakNilTestOperand(AExpr) <> nil then
+  begin
+    { W <> nil, Assigned(W): plain loads of the slot and its box (see
+      WeakNilTestOperand) }
+    EmitLValueAddrToX0(WeakNilTestOperand(AExpr));
+    Self.Emit(#9'ldr x0, [x0]');            { the weak box }
+    DoneL := NewLabel('weaknil');
+    Self.Emit(Format(#9'cbz x0, %s', [DoneL]));
+    Self.Emit(#9'ldr x0, [x0]');            { its target }
+    Self.Emit(DoneL + ':');
+    Self.Emit(#9'cmp x0, #0');
+    if (AExpr is TBinaryExpr) and (TBinaryExpr(AExpr).Op = boEQ) then
+      Self.Emit(#9'cset x0, eq')
+    else
+      Self.Emit(#9'cset x0, ne');
+    Exit;
+  end;
   { ClassCreate carries the resolved CONSTRUCTOR in ResolvedDecl, so it must
     be claimed before any arm that lowers a resolved call as a plain call }
   if (AExpr is TFuncCallExpr) and
@@ -7386,6 +7564,11 @@ begin
   if IsDynArrayCopyCall(AExpr) then
   begin
     EmitDynArrayCopyCall(TFuncCallExpr(AExpr));
+    Exit;
+  end;
+  if IsArrayConstCopy(AExpr) then
+  begin
+    EmitArrayConstCopy(TFuncCallExpr(AExpr));
     Exit;
   end;
   if IsDynArrayConcatExpr(AExpr) then
@@ -8634,7 +8817,8 @@ begin
       { @Rec.S[I] / @Obj.S[I] -- a byte of a string FIELD (the index is
         folded into the field access) }
       EmitStrByteAddrToX0(TFieldAccessExpr(TAddrOfExpr(AExpr).Expr).PropIndexExpr,
-        nil, TFieldAccessExpr(TAddrOfExpr(AExpr).Expr));
+        nil, TFieldAccessExpr(TAddrOfExpr(AExpr).Expr),
+        TAddrOfExpr(AExpr).BorrowedStr);
       Exit;
     end;
     if (TAddrOfExpr(AExpr).Expr is TFieldAccessExpr) and
@@ -8679,7 +8863,8 @@ begin
           { @S[I] -- a byte of a string variable or field }
           EmitStrByteAddrToX0(
             TStringSubscriptExpr(TAddrOfExpr(AExpr).Expr).IndexExpr,
-            TStringSubscriptExpr(TAddrOfExpr(AExpr).Expr).StrExpr, nil);
+            TStringSubscriptExpr(TAddrOfExpr(AExpr).Expr).StrExpr, nil,
+            TAddrOfExpr(AExpr).BorrowedStr);
           Exit;
         end;
         tyPChar:
@@ -10148,23 +10333,21 @@ begin
     is static rodata — never refcounted. }
   if AAsgn.IsWeakLhs then
   begin
-    { weak interface: the obj half goes through the weak table; the itab
-      half is plain data }
+    { weak interface: both halves go through _WeakAssignIntf, so that a
+      load on another thread sees a pair that belongs together }
     if AAsgn.IsVarParam or (AAsgn.ImplicitSelfField <> nil) then
       InternalError('[Weak] interface assignment to a var parameter or ' +
         'field: [Weak] marks only variables here (a field is a field store)',
         AAsgn);
     { any interface source (a class value narrowed, an interface variable,
       field or call result) through the shared pair lowering.  The obj half
-      is registered in the weak table; an OWNED obj (WI := MakeI()) is then
+      is stored as a weak box; an OWNED obj (WI := MakeI()) is then
       released -- nothing else holds it, so it dies and the slot is nilled,
       as for a [Weak] class variable (P3-6) }
     Owned := EmitIntfPairToX0X1(AAsgn.Expr, AAsgn.ResolvedLhsType);
     Self.Emit(#9'stp x0, x1, [sp, #-16]!');      { [obj, itab] }
-    EmitStoreSlot('x1', AAsgn.Name + '_itab');
-    Self.Emit(#9'mov x1, x0');
     EmitSlotAddr('x0', AAsgn.Name);
-    EmitCallSym('_WeakAssign');
+    EmitWeakPairAssign();
     Self.Emit(#9'ldp x0, x1, [sp], #16');
     if Owned and not (AAsgn.Expr is TNilLiteral) then
       EmitCallSym('_ClassRelease');
@@ -10242,6 +10425,19 @@ begin
     Self.Emit(#9'mov x0, xzr');
     Self.Emit(#9'mov x1, xzr');
     Result := True;                   { nothing to retain }
+    Exit;
+  end;
+  if IsWeakSlotRead(AExpr) then
+  begin
+    { a [Weak] interface: the pair through _WeakLoadIntf (the obj held to
+      the end of the statement, so a borrow to the consumer) -- or a nil
+      pair once the object is gone }
+    EmitLValueAddrToX0(AExpr);
+    Self.Emit(#9'sub sp, sp, #16');
+    Self.Emit(#9'mov x1, sp');            { the itab's place }
+    EmitCallSym('_WeakLoadIntf');
+    DeferNativeClassRelease();
+    EmitPopTo('x1');
     Exit;
   end;
   if (AExpr.ResolvedType <> nil) and (AExpr.ResolvedType.Kind = tyClass) then
@@ -10477,6 +10673,13 @@ begin
     'does not produce', AExpr);
 end;
 
+procedure TArm64Backend.EmitWeakPairAssign();
+begin
+  Self.Emit(#9'ldr x1, [sp]');
+  Self.Emit(#9'ldr x2, [sp, #8]');
+  EmitCallSym('_WeakAssignIntf');
+end;
+
 procedure TArm64Backend.EmitIntfStoreStacked(AOff: Int;
   AValueExpr: TASTExpr; AIntfType: TTypeDesc; AWeak, AUnretained: Boolean);
 var
@@ -10485,23 +10688,23 @@ begin
   if AWeak or AUnretained then
   begin
     { a NON-OWNING interface slot (a field, or a [Weak] variable behind an
-      address) takes no reference and drops none: the
-      obj half is registered in the weak table ([Weak]) or stored plainly
-      ([Unretained]); the itab half is plain data either way.  An owned
-      source has no other owner, so it is released once stored -- as for
-      a non-owning class field (EmitInstanceFieldStore) }
+      address) takes no reference and drops none: the pair goes through
+      _WeakAssignIntf ([Weak]) or is stored plainly ([Unretained]).  An
+      owned source has no other owner, so it is released once stored -- as
+      for a non-owning class field (EmitInstanceFieldStore) }
     Owned := EmitIntfPairToX0X1(AValueExpr, AIntfType);
     Self.Emit(#9'stp x0, x1, [sp, #-16]!');      { [base][obj,itab] }
     Self.Emit(#9'ldr x9, [sp, #16]');
-    Self.Emit(Format(#9'str x1, [x9, #%d]', [AOff + 8]));
     if AWeak then
     begin
       EmitAddSubImm('add', 'x0', 'x9', AOff);
-      Self.Emit(#9'ldr x1, [sp]');
-      EmitCallSym('_WeakAssign');
+      EmitWeakPairAssign();
     end
     else
+    begin
+      Self.Emit(Format(#9'str x1, [x9, #%d]', [AOff + 8]));
       Self.Emit(Format(#9'str x0, [x9, #%d]', [AOff]));
+    end;
     Self.Emit(#9'ldp x0, x1, [sp], #16');
     if Owned and not (AValueExpr is TNilLiteral) then
       EmitCallSym('_ClassRelease');
@@ -10701,7 +10904,7 @@ begin
      (AAsgn.ResolvedLhsType.Kind = tyInterface) then
   begin
     { a captured interface: the shared pair store through its address (a
-      [Weak] one registers the slot rather than retaining) }
+      [Weak] one takes its weak box rather than retaining) }
     EmitFatTargetAddr('x0', AAsgn);
     EmitPushX0();
     EmitIntfStoreStacked(0, AAsgn.Expr, AAsgn.ResolvedLhsType,
@@ -10867,9 +11070,9 @@ begin
         'flagged IsWeakLhs)', AAsgn);
     if AAsgn.IsWeakLhs then
     begin
-      { weak slot: registered in the weak table, no refcount held.  An
+      { weak slot: holds the object's weak box, not a reference to it.  An
         owned +1 RHS (W := MakeObj()) is registered, then its +1 dropped:
-        nothing else holds the object, so it dies and the weak table nils
+        nothing else holds the object, so it dies and the runtime empties
         the slot -- the x86-64 behaviour (P3-6) }
       Self.EmitExprToX0(AAsgn.Expr);
       if ArcExprOwnsRef(AAsgn.Expr) then
@@ -11278,7 +11481,9 @@ begin
       Self.EmitExprToX0(TASTExpr(ACall.Args.Items[0]))
     else
       Self.Emit(#9'movz x0, #0');
-    EmitCallSym('exit');
+    { the program's teardown first, then exit (runtime.exc _HaltProgram;
+      BUG-20261214-halt-skips-finalization) }
+    EmitCallSym('_HaltProgram');
     Exit;
   end;
   if IsBuiltinCall(ACall, 'Sleep') and (ACall.ResolvedDecl = nil) and
@@ -12993,6 +13198,7 @@ end;
 procedure TArm64Backend.EmitRaise(AStmt: TRaiseStmt);
 var
   SkipL: string;
+  Mark: Int;
 begin
   if AStmt.Expr = nil then
   begin
@@ -13031,16 +13237,9 @@ begin
     EmitCallSym('_Reraise');
     Exit;
   end;
-  { NOTE (BUG-049): a raise operand that reads a class field off an owned
-    transient (raise MakeFactory().ExcField) is NOT flushed.  The exception
-    object aliases the transient's graph and ESCAPES via the exception
-    machinery, so releasing the transient would free the in-flight exception
-    (UAF), and AddRef-pinning to compensate leaks it after the handler.  The
-    deferred base stays in its _pendrel slot (leaked, never a UAF) — the sole
-    residual of BUG-049; the common contexts are all flushed and leak-free.
-    Mirrors the x86-64 backend.  For the same reason no receiver is held
-    while the operand is lowered (raise Factory.MakeError()): the hold's
-    release would never run. }
+  { No receiver is held while the operand is lowered (raise
+    Factory.MakeError()): the hold's release would never run. }
+  Mark := FPendingRelCount;
   FNoRecvHold := True;
   Self.EmitExprToX0(AStmt.Expr);
   FNoRecvHold := False;
@@ -13053,8 +13252,17 @@ begin
     EmitCallSym('_ClassAddRef');
     EmitPopTo('x0');
   end;
-  { the operand's deferred base stays in its _pendrel slot (BUG-049): the
-    walk must not release it either, or the exception it owns is freed }
+  { The operand's deferred releases -- a base it read a field off, a weak
+    read parked by _WeakLoad -- are released now, as at the end of any
+    statement: _Raise never returns to the statement's end.  The exception
+    holds its own reference by now, so releasing a base whose graph also
+    holds it cannot free it (BUG-049).  Mirrors the x86-64 backend. }
+  if FPendingRelCount > Mark then
+  begin
+    EmitPushX0();
+    FlushNativePendingReleases(Mark);
+    EmitPopTo('x0');
+  end;
   UnwPendCloseAll();
   EmitCallSym('_Raise');
 end;
@@ -13086,6 +13294,23 @@ var
   Br: TCaseBranch;
   EndL, NextL, BodyL, SkipL: string;
   CaseMark: Int;
+
+  { Every path out of the dispatch takes the selector off the stack and
+    disposes an owned string selector BEFORE a branch body runs: a body can
+    leave by Exit, Break, Continue or a raise, and one that did so from
+    inside the selector's bracket left 16 bytes of stack behind -- a loop of
+    Continues ran the stack out -- and leaked the string. }
+  procedure DropSelector;
+  begin
+    if AStmt.IsStringCase and ArcBuiltinStrArgOwnsRef(AStmt.Selector) then
+    begin
+      EmitPopTo('x0');
+      EmitStrDisposeX0(AStmt.Selector);
+    end
+    else
+      Self.Emit(#9'add sp, sp, #16');
+  end;
+
 begin
   { chained compares — selector evaluated ONCE and kept on the stack
     across the branch tests (a value expression can be a call).  Ordinal
@@ -13146,22 +13371,15 @@ begin
     end;
     Self.Emit(Format(#9'b %s', [NextL]));
     Self.Emit(BodyL + ':');
+    DropSelector();
     EmitStmt(Br.Stmt);
     Self.Emit(Format(#9'b %s', [EndL]));
     Self.Emit(NextL + ':');
   end;
+  DropSelector();
   if AStmt.ElseStmt <> nil then
     EmitStmt(AStmt.ElseStmt);
   Self.Emit(EndL + ':');
-  if AStmt.IsStringCase and ArcBuiltinStrArgOwnsRef(AStmt.Selector) then
-  begin
-    { transient selector (concat/call result): dispose by refcount shape
-      once dispatch is done — all branch bodies rejoin at EndL with the
-      selector bracket still live }
-    Self.Emit(#9'ldr x0, [sp]');
-    EmitStrDisposeX0(AStmt.Selector);
-  end;
-  Self.Emit(#9'add sp, sp, #16');   { drop the selector }
 end;
 
 procedure TArm64Backend.EmitExprToX0Aux(AExpr: TASTExpr);
@@ -14557,6 +14775,47 @@ end;
 procedure TArm64Backend.EmitNarrowX0(AType: TTypeDesc);
 begin
   EmitNarrowReg('x0', AType);
+end;
+
+procedure TArm64Backend.EmitWidenNarrowX0(AType: TTypeDesc);
+var
+  W: Int;
+begin
+  { x0 holds a value read 64 bits wide from an 8-byte slot whose declared
+    type is narrower.  Only the low RawSize bytes are the value: a write
+    through memory (Move(..., Result, 2), an untyped var parameter, a
+    pointer) stores just those bytes and leaves the rest as they were.
+    Re-extend from the declared width and signedness exactly as
+    EmitElemLoadFrom loads such a value from memory, so a caller widening
+    the result sees the value, not the slot's stale upper bytes
+    (BUG-20261217-arm64-narrow-result-move). }
+  if AType = nil then Exit;
+  W := AType.RawSize();
+  case W of
+    1:
+    begin
+      Self.Emit(#9'lsl x0, x0, #56');
+      if AType.Kind = tyInt8 then
+        Self.Emit(#9'asr x0, x0, #56')
+      else
+        Self.Emit(#9'lsr x0, x0, #56');
+    end;
+    2:
+    begin
+      Self.Emit(#9'lsl x0, x0, #48');
+      if AType.Kind = tySmallInt then
+        Self.Emit(#9'asr x0, x0, #48')
+      else
+        Self.Emit(#9'lsr x0, x0, #48');
+    end;
+    4:
+      if AType.Kind in [tyUInt32, tySet, tySingle] then
+        Self.Emit(#9'mov w0, w0')     { zero-extends into x0 }
+      else
+        Self.Emit(#9'sxtw x0, w0');
+  else
+    { 8 bytes and wider: the slot is the whole value }
+  end;
 end;
 
 procedure TArm64Backend.EmitNarrowReg(const AReg: string; AType: TTypeDesc);
@@ -16565,7 +16824,7 @@ begin
         if not (VD.IsWeak or VD.IsUnretained) then
           FIntfLocals.Add(VD.Names.Strings[J]);
       end;
-      { a weak slot holds no reference but IS registered in the weak table:
+      { a weak slot holds no reference to its object but one to a weak box:
         it must be deregistered before the frame dies, or freeing the target
         later nils a dead stack slot }
       if VD.IsWeak and (VD.ResolvedType.Kind in [tyClass, tyInterface]) then
@@ -16627,6 +16886,9 @@ begin
     the fat value it was called through. }
   if (ADecl.EnvCaptured <> nil) and not ADecl.IsAnonThunk then
     Result.Add(TUnwSlot.Create('__envp', uskClass));
+  { a [Weak Self] thunk holds the receiver it loaded for the call }
+  if ThunkHoldsWeakSelf(ADecl) then
+    Result.Add(TUnwSlot.Create('Self', uskClass));
   for I := 0 to FStrLocals.Count - 1 do
     Result.Add(TUnwSlot.Create(FStrLocals.Strings[I], uskStr));
   { borrowed Self is NOT in FObjLocals }
@@ -16811,7 +17073,7 @@ begin
       end;
       uskWeak:
       begin
-        { deregister the slot from the weak table }
+        { drop the slot's weak reference }
         EmitSlotAddr('x0', S.Name);
         EmitCallSym('_WeakClear');
       end;
@@ -17034,6 +17296,11 @@ begin
       FEnvCaps.AddStrings(ADecl.BlockEnvCaptured);
       FEnvPacked.AddStrings(ADecl.BlockEnvCaptured);
     end;
+    { a [Weak Self] thunk reads Self from the slot its prologue filled and
+      holds, and the method around it from its own parameter: the env field
+      is a weak reference }
+    if EnvHoldsWeakSelf(ADecl) and (FEnvCaps.IndexOf('Self') >= 0) then
+      FEnvCaps.Delete(FEnvCaps.IndexOf('Self'));
     FCapturedVars := FEnvCaps;
     FCurEnvCaptured := FEnvPacked;
   end;
@@ -17689,7 +17956,9 @@ begin
   begin
     EmitLoadSlot('x0', 'Result');
     if FResultFloat then
-      Self.Emit(#9'fmov d0, x0');   { Double results return in d0 }
+      Self.Emit(#9'fmov d0, x0')    { Double results return in d0 }
+    else
+      EmitWidenNarrowX0(ADecl.ResolvedReturnType);
   end;
   EmitPromoSaveRestore(False);
   Self.Emit(#9'mov sp, x29');
@@ -18060,11 +18329,34 @@ var
   RecH: array of Int;
   RecOpndTop: Int;
   Lbl: string;
+  CtorAlloc, CtorAllocated: Boolean;
+  CtorClass: TRecordTypeDesc;
+  CtorSym, CtorSlot: string;
+  CtorLine, RecvOff: Int;
 begin
   SetLength(RecH, AArgs.Count);
   for I := 0 to AArgs.Count - 1 do
     RecH[I] := -1;
   RecOpndTop := FOpndTop;
+  { a constructor's deferred allocation, captured now -- a constructor call
+    among the arguments sets its own }
+  if FCtorAllocPending and not ASelfPushed then
+    InternalError('constructor call whose receiver was not pushed', nil);
+  CtorAlloc := ASelfPushed and FCtorAllocPending;
+  CtorAllocated := False;
+  CtorClass := nil;
+  CtorSym := '';
+  CtorLine := 0;
+  CtorSlot := '';
+  if CtorAlloc then
+  begin
+    CtorClass := FCtorAllocClass;
+    CtorSym := FCtorAllocSym;
+    CtorLine := FCtorAllocLine;
+    CtorSlot := FCtorAllocSlot;
+    FCtorAllocPending := False;
+    FCtorAllocClass := nil;
+  end;
   { an indirect call's target slot, captured now -- a closure call among the
     arguments re-sets FIndirectSlot for itself }
   IndSlot := '';
@@ -18917,6 +19209,24 @@ begin
           limited to scalars by ValidateVarArgsExtras }
         InternalError('call argument of this type', Arg);
     end;
+    if CtorAlloc then
+    begin
+      CtorAllocated := True;
+      { Every argument is evaluated and parked: only now allocate the
+        instance (a raising argument must find none to destroy), into the
+        receiver's place -- the deepest of the pushed run -- and the slot
+        the unwind tables cover while the constructor runs. }
+      RecvOff := (PopRegs.Count - 1) * 16;
+      if CtorClass = nil then
+      begin
+        Self.Emit(Format(#9'ldr x0, [sp, #%d]', [RecvOff]));
+        EmitDynamicClassCreate(CtorLine);
+      end
+      else
+        EmitStaticClassAlloc(CtorClass, CtorSym, CtorLine);
+      Self.Emit(Format(#9'str x0, [sp, #%d]', [RecvOff]));
+      EmitStoreSlot('x0', CtorSlot);
+    end;
     { pop last-pushed-first into each value's pre-assigned register }
     for I := PopRegs.Count - 1 downto 0 do
     begin
@@ -19114,6 +19424,8 @@ begin
   FOpndTop := RecOpndTop;
   if StackArea > 0 then
     EmitAddSubImm('add', 'sp', 'sp', StackArea);
+  if CtorAlloc and not CtorAllocated then
+    InternalError('constructor call whose instance was never allocated', nil);
 end;
 
 { ---- data sections ------------------------------------------------------- }
@@ -19548,8 +19860,7 @@ begin
     begin
       CD := TConstDecl(MemberConsts.Items[J]);
       if not CD.IsArrayConst then Continue;
-      Lbl := CodegenMangle(TTypeDecl(ABlock.TypeDecls.Items[I]).Name + '_' +
-        CD.Name);
+      Lbl := CodegenMangle(CD.ResolvedEmitName);
       if not CD.IsExportedConst then
         Self.Emit(Format('.globl %s', [Lbl]));
       EmitOne(CD, Lbl);
@@ -20169,9 +20480,15 @@ var
   IsBareVis: Boolean;
   GII: TGenericInterfaceInstance;
   IDesc: TTypeDesc;
+  VSlot: Int;
+  MSym, Thunk: string;
+  RetType: TTypeDesc;
+  Thunks: TStringList;
 begin
   if (FIntfDecls.Count = 0) and (FClassDecls.Count = 0) and
      (FGenericIntfInstances.Count = 0) then Exit;
+  Thunks := TStringList.Create();
+  try
   Self.Emit(SecData());
   { interface typeinfo: the address IS the identity token }
   for I := 0 to FIntfDecls.Count - 1 do
@@ -20281,10 +20598,33 @@ begin
         Self.Emit(Format('%s:', [ISym]));
         for K := 0 to ID.MethodCount() - 1 do
         begin
+          { Resolved from the descriptors: a virtual method dispatches
+            through a thunk on Self's vtable, so an override in a descendant
+            is reached through this (possibly static-class) itab
+            (BUG-20261215-intf-virtual-dispatch); any other method binds to
+            its symbol. }
+          if ResolveItabEntry(ClassRT, ID, ID.MethodName(K), VSlot, MSym,
+            RetType) then
+          begin
+            if VSlot >= 0 then
+            begin
+              { local to the object, beside the itab that names it: a weak
+                itab copy another object wins names that object's thunk }
+              Thunk := ISym + '_ivt' + IntToStr(K);
+              Thunks.Add('.balign 4');
+              Thunks.Add(Thunk + ':');
+              Thunks.Add(#9'ldr x16, [x0]');
+              Thunks.Add(Format(#9'ldr x16, [x16, #%d]', [(VSlot + 1) * 8]));
+              Thunks.Add(#9'br x16');
+              Self.Emit(#9'.quad ' + Thunk);
+            end
+            else
+              Self.Emit(#9'.quad ' + DarwinSym(CodegenMangle(MSym)));
+          end
           { an ABSTRACT interface method (no implementation) points at the
             abort stub; otherwise the vtable-slot ImplName (correct across
             units and for generic-instance clones). }
-          if IsAbstractClassMethod(ClassRT, ID.MethodName(K)) then
+          else if IsAbstractClassMethod(ClassRT, ID.MethodName(K)) then
             Self.Emit(#9'.quad ' + DarwinSym('_AbstractMethodError'))
           else
             Self.Emit(Format(#9'.quad %s',
@@ -20313,6 +20653,16 @@ begin
     finally
       Intfs.Free();
     end;
+  end;
+  if Thunks.Count > 0 then
+  begin
+    Self.Emit('.text');
+    for I := 0 to Thunks.Count - 1 do
+      Self.Emit(Thunks.Strings[I]);
+    Self.Emit(SecData());
+  end;
+  finally
+    Thunks.Free();
   end;
 end;
 
@@ -20693,6 +21043,9 @@ function TArm64Backend.RecvExprIsHeld(AExpr: TASTExpr): Boolean;
 var
   IE: TIdentExpr;
 begin
+  { a [Weak] read already holds its object to the end of the statement }
+  if IsWeakSlotRead(AExpr) then
+    Exit(True);
   Result := False;
   if not (AExpr is TIdentExpr) then Exit;
   IE := TIdentExpr(AExpr);
@@ -21012,10 +21365,11 @@ begin
       reference, so it is released straight away (x86-64 parity).  Cls is
       a variable or any class-reference expression. }
     EmitMetaclassRecvToX0(AStmt.ObjectName, AStmt.ObjExpr, AStmt.IsVarParam);
-    EmitCallSym('_ClassCreate');
     MD := TMethodDecl(AStmt.ResolvedMethod);
     if MD <> nil then
-      EmitCtorBodyCall(MD, AStmt.Args);
+      EmitCtorBodyCall(MD, AStmt.Args, nil, '', AStmt.Line)
+    else
+      EmitDynamicClassCreate(AStmt.Line);
     EmitAfterConstruction(AStmt.ResolvedClassType, True);
     EmitCallSym('_ClassRelease');
     Exit;
@@ -21387,27 +21741,20 @@ var
   I: Int;
 begin
   Self.EmitExprToX0(TASTExpr(AExpr.Args.Items[0]));
-  if FDebugMode then
-  begin
-    { keep the typeinfo for the leak tracker's class name }
-    EmitPushX0();
-    EmitCallSym('_ClassCreate');
-    EmitPopTo('x9');
-    EmitLeakTrackerRegister('x9', '', AExpr.Line);
-  end
-  else
-    EmitCallSym('_ClassCreate');
   if AExpr.ResolvedDecl <> nil then
   begin
     CtorArgs := TObjectList.Create(False);
     try
       for I := 1 to AExpr.Args.Count - 1 do
         CtorArgs.Add(AExpr.Args.Items[I]);
-      EmitCtorBodyCall(TMethodDecl(AExpr.ResolvedDecl), CtorArgs);
+      EmitCtorBodyCall(TMethodDecl(AExpr.ResolvedDecl), CtorArgs, nil, '',
+        AExpr.Line);
     finally
       CtorArgs.Free();
     end;
-  end;
+  end
+  else
+    EmitDynamicClassCreate(AExpr.Line);
   EmitAfterConstruction(nil, True);
 end;
 
@@ -21433,22 +21780,14 @@ begin
     if AExpr.IsMetaclassDispatch then
     begin
       EmitMetaclassRecvToX0(AExpr.ObjectName, AExpr.ObjExpr, AExpr.IsVarParam);
-      if FDebugMode then
-      begin
-        { keep the typeinfo VALUE for the leak tracker's class name }
-        EmitPushX0();
-        EmitCallSym('_ClassCreate');
-        EmitPopTo('x9');
-        EmitLeakTrackerRegister('x9', '', AExpr.Line);
-      end
-      else
-        EmitCallSym('_ClassCreate');
       MD := TMethodDecl(AExpr.ResolvedMethod);
       { a resolved ctor is CALLED even when Body = nil — imported unit
         interfaces carry declaration stubs; the body lives in the
         owning unit's object }
       if MD <> nil then
-        EmitCtorBodyCall(MD, AExpr.Args);
+        EmitCtorBodyCall(MD, AExpr.Args, nil, '', AExpr.Line)
+      else
+        EmitDynamicClassCreate(AExpr.Line);
       { MD = nil here means a parameterless ctor with no user body (the
         implicit default constructor).  An undeclared Create* variant WITH
         args never reaches codegen — the semantic pass desugars CreateFmt
@@ -21483,40 +21822,23 @@ begin
     if Sym = '' then
       InternalError('constructor for class ''' + AExpr.ObjectName +
         ''' with no resolved class type', AExpr);
-    { Allocate, install the vtable, and take the constructor call's OWNED
-      reference before the body runs (ArcExprOwnsRef reports a constructor
-      call as owning, so the consumer takes it over): an instance under
-      construction is never at refcount 0, which a retain/release pair in
-      the body -- Self captured by a closure, handed to a worker thread --
-      would otherwise take back to 0 and free.  x86-64 does the same. }
-    if AExpr.ResolvedClassType is TRecordTypeDesc then
-      EmitIntLiteral('x0',
-        TRecordTypeDesc(AExpr.ResolvedClassType).TotalSize())
-    else
+    if not (AExpr.ResolvedClassType is TRecordTypeDesc) then
       InternalError('constructor for class ''' + AExpr.ObjectName +
         ''' with no resolved class type', AExpr);
-    Self.Emit(Format(#9'adrp x1, %s@PAGE', [FieldCleanupSym(Sym)]));
-    Self.Emit(Format(#9'add x1, x1, %s@PAGEOFF', [FieldCleanupSym(Sym)]));
-    EmitCallSym('_ClassAlloc');
-    if TRecordTypeDesc(AExpr.ResolvedClassType).HasVTable() then
-    begin
-      Self.Emit(Format(#9'adrp x9, %s@PAGE', [VtableSym(Sym)]));
-      Self.Emit(Format(#9'add x9, x9, %s@PAGEOFF', [VtableSym(Sym)]));
-      Self.Emit(#9'str x9, [x0]');
-    end;
-    EmitPushX0();
-    EmitCallSym('_ClassAddRef');      { the call's owned reference }
-    EmitPopTo('x0');
-    EmitLeakTrackerRegister('', TypeinfoSym(Sym), AExpr.Line);
     MD := TMethodDecl(AExpr.ResolvedMethod);
     { called even when Body = nil — imported unit interfaces carry
-      declaration stubs; the body lives in the owning unit's object }
+      declaration stubs; the body lives in the owning unit's object.  The
+      instance is allocated once the arguments are evaluated. }
     if MD <> nil then
-      EmitCtorBodyCall(MD, AExpr.Args);
-    { MD = nil here means a parameterless ctor with no user body (the
-      implicit default constructor).  An undeclared Create* variant WITH
-      args never reaches codegen — the semantic pass desugars CreateFmt
-      and rejects any other arg-bearing undeclared ctor (BUG-046 fix). }
+      EmitCtorBodyCall(MD, AExpr.Args,
+        TRecordTypeDesc(AExpr.ResolvedClassType), Sym, AExpr.Line)
+    else
+      { MD = nil here means a parameterless ctor with no user body (the
+        implicit default constructor).  An undeclared Create* variant WITH
+        args never reaches codegen — the semantic pass desugars CreateFmt
+        and rejects any other arg-bearing undeclared ctor (BUG-046 fix). }
+      EmitStaticClassAlloc(TRecordTypeDesc(AExpr.ResolvedClassType), Sym,
+        AExpr.Line);
     EmitAfterConstruction(AExpr.ResolvedClassType, False);
     Exit;
   end;
@@ -21951,11 +22273,22 @@ begin
     Self.Emit(#9'add x1, x1, section$end$__DATA$__blaise_unw@PAGEOFF');
     EmitCallSym('_UnwindInit');
   end;
+  { The target's layout unit (rtl.platform.layout.<os>) is linked by the driver
+    but imported by no unit, so it is not among FUnitInits: call its init by
+    name, and first, as x86-64 does.  On macOS it prepares the buckets an idle
+    fiber worker waits in. }
+  EmitCallSym(PlatformLayoutInitSym(FTarget));
   { unit initialization sections, in dependency (append) order }
   for I := 0 to FUnitInits.Count - 1 do
     Self.Emit(Format(#9'bl %s', [FUnitInits.Strings[I]]));
   EmitGenStaticRegistrations(AProg.GenericInstances,
     AProg.GenericRecordInstances);
+  { every unit is initialised: hand the runtime the program's teardown, so
+    a Halt runs it before it exits, as the end of main does (ADR-0054;
+    BUG-20261214-halt-skips-finalization) }
+  Self.Emit(Format(#9'adrp x0, %s@PAGE', [DarwinSym(PROG_TEARDOWN_SYM)]));
+  Self.Emit(Format(#9'add x0, x0, %s@PAGEOFF', [DarwinSym(PROG_TEARDOWN_SYM)]));
+  EmitCallSym('_SetProgramTeardown');
   { --debug: switch the ARC leak tracker on (it registers its own exit-time
     report); strings and dyn-arrays are then tracked by the RTL, class
     instances at each construction site (EmitLeakTrackerRegister).  Mirrors
@@ -21967,65 +22300,9 @@ begin
   EmitStmtList(AProg.Block.Stmts);
 
   Self.Emit(FExitLabel + ':');
-  { the main thread's managed threadvars: it ends with exit(), not a thread
-    exit, so its copies are released here -- first, as a worker's are while
-    every unit is still alive (runtime.mem _ThreadVarsRelease) }
-  EmitCallSym('_ThreadVarsRelease');
-  { Then the program's own globals, BEFORE any unit is finalised: teardown
-    is reverse initialisation order and the program body ran after every
-    unit's initialisation (x86-64 parity; language-rationale, "Unit
-    Teardown").  A unit-owned global is released by its unit's final below,
-    never here (FFiniReleased) -- in a whole-program build the unit's
-    globals share these lists with the program's. }
-  for I := 0 to FStrGlobals.Count - 1 do
-  begin
-    if FFiniReleased.IndexOf(FStrGlobals.Strings[I]) >= 0 then Continue;
-    EmitLoadSlot('x0', FStrGlobals.Strings[I]);
-    EmitCallSym('_StringRelease');
-  end;
-  for I := 0 to FRecGlobals.Count - 1 do
-    if AggHasManaged(TTypeDesc(FRecGlobals.Objects[I])) and
-       (FFiniReleased.IndexOf(FRecGlobals.Strings[I]) < 0) then
-    begin
-      Self.Emit(#9'str x19, [sp, #-16]!');
-      EmitSlotAddr('x19', FRecGlobals.Strings[I]);
-      Self.EmitManagedReleaseAt(TTypeDesc(FRecGlobals.Objects[I]),
-        'x19', False);
-      Self.Emit(#9'ldr x19, [sp], #16');
-    end;
-  for I := 0 to FObjGlobals.Count - 1 do
-  begin
-    if FFiniReleased.IndexOf(FObjGlobals.Strings[I]) >= 0 then Continue;
-    EmitLoadSlot('x0', FObjGlobals.Strings[I]);
-    EmitCallSym('_ClassRelease');
-  end;
-  for I := 0 to FIntfGlobals.Count - 1 do
-  begin
-    if FFiniReleased.IndexOf(FIntfGlobals.Strings[I]) >= 0 then Continue;
-    EmitLoadSlot('x0', FIntfGlobals.Strings[I]);
-    EmitCallSym('_ClassRelease');
-  end;
-  for I := 0 to FDynGlobals.Count - 1 do
-  begin
-    if FFiniReleased.IndexOf(FDynGlobals.Strings[I]) >= 0 then Continue;
-    EmitLoadSlot('x0', FDynGlobals.Strings[I]);
-    EmitCallSym('_DynArrayRelease');
-  end;
-  { release the Env half of 'reference to' closure globals (arkRefEnv) }
-  for I := 0 to FRefGlobals.Count - 1 do
-  begin
-    if FFiniReleased.IndexOf(FRefGlobals.Strings[I]) >= 0 then Continue;
-    EmitSlotAddr('x0', FRefGlobals.Strings[I]);
-    Self.Emit(#9'ldr x0, [x0, #8]');
-    EmitCallSym('_ClassRelease');
-  end;
-  { last, the unit teardowns in REVERSE initialisation order: each runs its
-    finalization section, then releases the unit's managed globals }
-  for I := FUnitFinals.Count - 1 downto 0 do
-    Self.Emit(Format(#9'bl %s', [FUnitFinals.Strings[I]]));
-  { the static vars of generic instances, after EVERY unit's final: a unit
-    finalized late may still read one (runtime.arc _StaticSlotsRelease) }
-  EmitCallSym('_StaticSlotsRelease');
+  { the teardown routine (EmitProgramTeardown), unless a Halt has
+    already run it }
+  EmitCallSym('_RunProgramTeardown');
   Self.Emit(#9'movz w0, #0');
   Self.Emit(#9'mov sp, x29');
   Self.Emit(#9'ldp x29, x30, [sp], #16');
@@ -22046,6 +22323,7 @@ begin
   FAsm.Append(BodyBuf.ToString());
   BodyBuf.Free();
 
+  EmitProgramTeardown();
   EmitGenStaticReleaseRoutines();
   EmitDynElemHooks();
   EmitUnwindBlock();
@@ -22133,7 +22411,7 @@ end;
   release, so a destructor that reads the variable sees nil), and the node
   _tvn_<Sym> -- Next, Fini, Registered: runtime.mem's TThreadVarNode --
   that every routine touching the variable arms on entry.  [Weak] slots are
-  cleared through the weak table; an [Unretained] one owns nothing and is
+  cleared through _WeakClear; an [Unretained] one owns nothing and is
   only nilled. }
 procedure TArm64Backend.EmitThreadVarFini(const ASym: string; AVD: TVarDecl);
 var
@@ -22796,6 +23074,78 @@ end;
   WEAK, like the slot, so the linker keeps one.  It releases the value with
   the same per-kind code the program-exit walk uses, then clears the slot
   (an interface's itab half too), so a second call is harmless. }
+procedure TArm64Backend.EmitProgramTeardown;
+var
+  I: Int;
+begin
+  Self.Emit('.text');
+  Self.Emit('.balign 4');
+  Self.Emit(DarwinSym(PROG_TEARDOWN_SYM) + ':');
+  Self.Emit(#9'stp x29, x30, [sp, #-16]!');
+  Self.Emit(#9'mov x29, sp');
+  { the main thread's managed threadvars: it ends with exit(), not a thread
+    exit, so its copies are released here -- first, as a worker's are while
+    every unit is still alive (runtime.mem _ThreadVarsRelease) }
+  EmitCallSym('_ThreadVarsRelease');
+  { Then the program's own globals, BEFORE any unit is finalised: teardown
+    is reverse initialisation order and the program body ran after every
+    unit's initialisation (x86-64 parity; language-rationale, "Unit
+    Teardown").  A unit-owned global is released by its unit's final below,
+    never here (FFiniReleased) -- in a whole-program build the unit's
+    globals share these lists with the program's. }
+  for I := 0 to FStrGlobals.Count - 1 do
+  begin
+    if FFiniReleased.IndexOf(FStrGlobals.Strings[I]) >= 0 then Continue;
+    EmitLoadSlot('x0', FStrGlobals.Strings[I]);
+    EmitCallSym('_StringRelease');
+  end;
+  for I := 0 to FRecGlobals.Count - 1 do
+    if AggHasManaged(TTypeDesc(FRecGlobals.Objects[I])) and
+       (FFiniReleased.IndexOf(FRecGlobals.Strings[I]) < 0) then
+    begin
+      Self.Emit(#9'str x19, [sp, #-16]!');
+      EmitSlotAddr('x19', FRecGlobals.Strings[I]);
+      Self.EmitManagedReleaseAt(TTypeDesc(FRecGlobals.Objects[I]),
+        'x19', False);
+      Self.Emit(#9'ldr x19, [sp], #16');
+    end;
+  for I := 0 to FObjGlobals.Count - 1 do
+  begin
+    if FFiniReleased.IndexOf(FObjGlobals.Strings[I]) >= 0 then Continue;
+    EmitLoadSlot('x0', FObjGlobals.Strings[I]);
+    EmitCallSym('_ClassRelease');
+  end;
+  for I := 0 to FIntfGlobals.Count - 1 do
+  begin
+    if FFiniReleased.IndexOf(FIntfGlobals.Strings[I]) >= 0 then Continue;
+    EmitLoadSlot('x0', FIntfGlobals.Strings[I]);
+    EmitCallSym('_ClassRelease');
+  end;
+  for I := 0 to FDynGlobals.Count - 1 do
+  begin
+    if FFiniReleased.IndexOf(FDynGlobals.Strings[I]) >= 0 then Continue;
+    EmitLoadSlot('x0', FDynGlobals.Strings[I]);
+    EmitCallSym('_DynArrayRelease');
+  end;
+  { release the Env half of 'reference to' closure globals (arkRefEnv) }
+  for I := 0 to FRefGlobals.Count - 1 do
+  begin
+    if FFiniReleased.IndexOf(FRefGlobals.Strings[I]) >= 0 then Continue;
+    EmitSlotAddr('x0', FRefGlobals.Strings[I]);
+    Self.Emit(#9'ldr x0, [x0, #8]');
+    EmitCallSym('_ClassRelease');
+  end;
+  { last, the unit teardowns in REVERSE initialisation order: each runs its
+    finalization section, then releases the unit's managed globals }
+  for I := FUnitFinals.Count - 1 downto 0 do
+    Self.Emit(Format(#9'bl %s', [FUnitFinals.Strings[I]]));
+  { the static vars of generic instances, after EVERY unit's final: a unit
+    finalized late may still read one (runtime.arc _StaticSlotsRelease) }
+  EmitCallSym('_StaticSlotsRelease');
+  Self.Emit(#9'ldp x29, x30, [sp], #16');
+  Self.Emit(#9'ret');
+end;
+
 procedure TArm64Backend.EmitGenStaticReleaseRoutines;
 var
   I, K, Sz, Off: Int;
@@ -22999,6 +23349,12 @@ end;
 
 procedure TArm64Backend.FinalizeEmit;
 begin
+  { once per buffer, as on x86-64: GenerateUnit finalises, and GetOutput
+    finalises a separate compile that has not been -- without the guard a
+    unit's output read back through GetOutput carried every data section,
+    threadvar and finaliser twice }
+  if FFinalized then Exit;
+  FFinalized := True;
   { unit-as-top compiles (separate compilation) emit their data sections
     here — EmitProgram has its own inline tail.  Without this a unit
     object DEFINES none of its globals/literals/metadata/cleanup fns and
@@ -23043,14 +23399,27 @@ begin
   Self.Emit(#9'ldr x20, [sp], #16');
 end;
 
-procedure TArm64Backend.EmitWeakClearAt(AOffset: Int;
-  const ABaseReg: string);
+procedure TArm64Backend.EmitWeakReleaseAt(AOffset: Int;
+  const ABaseReg: string; AZero: Boolean);
 begin
+  if not AZero then
+  begin
+    Self.Emit(Format(#9'ldr x0, [%s, #%d]', [ABaseReg, AOffset]));
+    EmitCallSym('_WeakRelease');
+    Exit;
+  end;
   if AOffset > 0 then
     Self.Emit(Format(#9'add x0, %s, #%d', [ABaseReg, AOffset]))
   else
     Self.Emit(Format(#9'mov x0, %s', [ABaseReg]));
   EmitCallSym('_WeakClear');
+end;
+
+procedure TArm64Backend.EmitWeakRetainAt(AOffset: Int;
+  const ABaseReg: string);
+begin
+  Self.Emit(Format(#9'ldr x0, [%s, #%d]', [ABaseReg, AOffset]));
+  EmitCallSym('_WeakAddRef');
 end;
 
 procedure TArm64Backend.EmitReleaseSlotAt(AType: TTypeDesc; AOffset: Int;

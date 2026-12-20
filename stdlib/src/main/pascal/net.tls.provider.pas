@@ -42,6 +42,11 @@ unit Net.Tls.Provider;
 //
 // NATIVE BACKEND ONLY (the pump uses async.io -> async.fibers, an inline-asm
 // context leaf the QBE backend rejects).  OpenSSL 3.x.
+//
+// THE PORT: TTlsProvider, TTlsContext and TTlsConn are abstract; the OpenSSL
+// classes (TOpenSSLProvider, TOpenSSLTlsContext, TOpenSSLTlsConn) are one
+// implementation of them, the pure-Blaise TLS 1.3 client in Net.Tls.Blaise
+// (TBlaiseTlsProvider, InstallBlaiseTlsProvider) another.
 
 interface
 
@@ -49,16 +54,94 @@ uses
   SysUtils;
 
 type
-  { A TLS connection: wraps an SSL object + two memory BIOs + a transport fd.
-    Read/Write move PLAINTEXT; the ciphertext pump is internal and fiber-aware.
-    Handshake completes the TLS negotiation.  Close sends close-notify then
-    frees the SSL object.  The transport fd is NOT owned (the caller/TTcpConn
-    owns it), so Close leaves it open for the owner to close. }
+  { A TLS connection over a transport fd: the port every provider
+    implements and every L5 component holds.  Read/Write move PLAINTEXT; the
+    ciphertext pump is internal and fiber-aware.  Handshake completes the TLS
+    negotiation.  Close sends close_notify and releases the session.  The
+    transport fd is NOT owned (the caller/TTcpConn owns it), so Close leaves
+    it open for the owner to close.
+
+    End of stream.  Read returns '' once the stream has ended, and Closed is
+    then True.  The peer's close_notify is the clean end; a transport EOF
+    without one is a truncation, which Read also ends with '' but records in
+    Truncated and LastError, so a caller that frames data by the end of the
+    stream can tell an attacker's early FIN from the real end.  LastError
+    also names why a handshake, read or write failed. }
   TTlsConn = class
+  protected
+    FFd: Int;              { transport socket fd, unretained }
+    FClosed: Boolean;
+    FServer: Boolean;
+    FIoTimeoutMs: Int64;
+    FTruncated: Boolean;
+    FLastError: string;
+  public
+    constructor Create(AFd: Int; AIsServer: Boolean);
+
+    { Complete the TLS handshake (parking the fiber while the network round-trip
+      is in flight).  Returns True on success, False on failure (verification
+      failure, protocol error, or transport EOF). }
+    function Handshake: Boolean; virtual; abstract;
+
+    { Read up to AMaxBytes of PLAINTEXT.  Returns the bytes read; '' on clean
+      close-notify / EOF / error (see Closed, Truncated and LastError). }
+    function Read(AMaxBytes: Int): string; virtual; abstract;
+
+    { Write all of ADATA as plaintext (encrypted on the wire).  Returns True
+      when every byte was accepted, False on error / peer close. }
+    function Write(const AData: string): Boolean; virtual; abstract;
+
+    { Send TLS close-notify (best effort) and release the session.
+      Idempotent.  Does NOT close the transport fd. }
+    procedure Close; virtual; abstract;
+
+    property Fd: Int read FFd;
+    property Closed: Boolean read FClosed;
+    property IsServer: Boolean read FServer;
+
+    { The stream ended with a transport EOF and no close_notify. }
+    property Truncated: Boolean read FTruncated;
+
+    { Why the connection failed (the first failure), '' while none has. }
+    property LastError: string read FLastError;
+
+    { The longest one wait on the transport may take, in milliseconds, during
+      Handshake, Read and Write; 0 (the default) waits indefinitely.  When it
+      passes, the operation fails as if the peer had closed. }
+    property IoTimeoutMs: Int64 read FIoTimeoutMs write FIoTimeoutMs;
+  end;
+
+  { A TLS context: the configuration connections are made from.  A client
+    context verifies and sends SNI by default; a server context holds a
+    certificate and private key.  NewConn wraps a transport fd in a fresh
+    TTlsConn ready to Handshake. }
+  TTlsContext = class
+  protected
+    FIsServer: Boolean;
+  public
+    constructor Create(AIsServer: Boolean);
+
+    { Create a TTlsConn over AFd.  For a client, AHostName drives SNI and the
+      hostname-verification check (pass '' to skip SNI/host-match — only sensible
+      when the context was created with verification off).  For a server,
+      AHostName is ignored.  nil when no connection can be made. }
+    function NewConn(AFd: Int; const AHostName: string): TTlsConn; virtual; abstract;
+
+    { Trust the CA certificate(s) in APemPath for peer verification (client
+      contexts), in addition to the OS trust store.  Use to pin a
+      private/self-signed CA.  Returns True on success. }
+    function TrustCertFile(const APemPath: string): Boolean; virtual; abstract;
+
+    property IsServer: Boolean read FIsServer;
+  end;
+
+  { The OpenSSL connection: an SSL object + two memory BIOs. }
+  TOpenSSLTlsConn = class(TTlsConn)
   private
     FSsl: Pointer;         { SSL* }
     FRbio: Pointer;        { BIO* memory bio, ciphertext IN  (peer -> us) }
     FWbio: Pointer;        { BIO* memory bio, ciphertext OUT (us   -> peer) }
+    FEof: Boolean;         { the transport reached EOF }
     { Drain wbio to the socket (FiberSend all pending ciphertext). }
     function FlushOut: Boolean;
     { Read one chunk of ciphertext from the socket into rbio.  Returns >0 on
@@ -79,59 +162,22 @@ type
       the transport fd.  Creates the two memory BIOs and attaches them. }
     constructor Create(ASsl: Pointer; AFd: Int; AIsServer: Boolean);
     destructor Destroy; override;
-
-    { Complete the TLS handshake (parking the fiber while the network round-trip
-      is in flight).  Returns True on success, False on failure (verification
-      failure, protocol error, or transport EOF). }
-    function Handshake: Boolean; virtual;
-
-    { Read up to AMaxBytes of PLAINTEXT.  Returns the bytes read; '' on clean
-      close-notify / EOF / error (see Closed). }
-    function Read(AMaxBytes: Int): string; virtual;
-
-    { Write all of ADATA as plaintext (encrypted on the wire).  Returns True
-      when every byte was accepted, False on error / peer close. }
-    function Write(const AData: string): Boolean; virtual;
-
-    { Send TLS close-notify (best effort) and free the SSL object.  Idempotent.
-      Does NOT close the transport fd. }
-    procedure Close; virtual;
-
-    property Fd: Int read FFd;
-    property Closed: Boolean read FClosed;
-
-    { The longest one wait on the transport may take, in milliseconds, during
-      Handshake, Read and Write; 0 (the default) waits indefinitely.  When it
-      passes, the operation fails as if the peer had closed. }
-    property IoTimeoutMs: Int64 read FIoTimeoutMs write FIoTimeoutMs;
+    function Handshake: Boolean; override;
+    function Read(AMaxBytes: Int): string; override;
+    function Write(const AData: string): Boolean; override;
+    procedure Close; override;
   end;
 
-  { A TLS context (wraps an SSL_CTX).  A client context verifies+SNIs by
-    default; a server context is loaded with a certificate + private key.
-    NewConn wraps a transport fd in a fresh TTlsConn ready to Handshake. }
-  TTlsContext = class
+  { The OpenSSL context (wraps an SSL_CTX). }
+  TOpenSSLTlsContext = class(TTlsContext)
   private
     FCtx: Pointer;         { SSL_CTX* }
-  protected
-    FIsServer: Boolean;
-    constructor CreateBase(AIsServer: Boolean);
   public
     constructor Create(ACtx: Pointer; AIsServer: Boolean);
     destructor Destroy; override;
-
-    { Create a TTlsConn over AFd.  For a client, AHostName drives SNI and the
-      hostname-verification check (pass '' to skip SNI/host-match — only sensible
-      when the context was created with verification off).  For a server,
-      AHostName is ignored. }
-    function NewConn(AFd: Int; const AHostName: string): TTlsConn; virtual;
-
-    { Trust the CA certificate(s) in APemPath for peer verification (client
-      contexts).  Use to pin a private/self-signed CA in addition to (or instead
-      of) the OS trust store.  Returns True on success. }
-    function TrustCertFile(const APemPath: string): Boolean; virtual;
-
+    function NewConn(AFd: Int; const AHostName: string): TTlsConn; override;
+    function TrustCertFile(const APemPath: string): Boolean; override;
     property Ctx: Pointer read FCtx;
-    property IsServer: Boolean read FIsServer;
   end;
 
   { The pluggable TLS port.  A component asks GTlsProvider for a context; it
@@ -186,8 +232,9 @@ const
 {$ENDIF}
 
 var
-  { The active provider.  nil until installed (InstallOpenSSLProvider or an
-    application-supplied provider).  L5 components raise a clear runtime error
+  { The active provider.  nil until installed (InstallOpenSSLProvider,
+    Net.Tls.Blaise's InstallBlaiseTlsProvider, or an application-supplied
+    provider).  L5 components raise a clear runtime error
     when TLS is requested and this is nil, rather than failing to link. }
   GTlsProvider: TTlsProvider;
 
@@ -680,42 +727,49 @@ begin
 end;
 
 { ---------------------------------------------------------------------------
-  TTlsConn - the memory-BIO pump
+  TTlsConn and TTlsContext - the port
+  --------------------------------------------------------------------------- }
+
+constructor TTlsConn.Create(AFd: Int; AIsServer: Boolean);
+begin
+  FFd := AFd;
+  FServer := AIsServer;
+  FClosed := False;
+  FTruncated := False;
+  FLastError := '';
+end;
+
+constructor TTlsContext.Create(AIsServer: Boolean);
+begin
+  FIsServer := AIsServer;
+end;
+
+{ ---------------------------------------------------------------------------
+  TOpenSSLTlsConn - the memory-BIO pump
   --------------------------------------------------------------------------- }
 
 const
   { Ciphertext pump chunk (bytes drained from/into a memory BIO per iteration). }
   PUMP_CHUNK = 16384;
 
-constructor TTlsConn.CreateBase(AFd: Int; AIsServer: Boolean);
+constructor TOpenSSLTlsConn.Create(ASsl: Pointer; AFd: Int; AIsServer: Boolean);
 begin
-  FSsl := nil;
-  FRbio := nil;
-  FWbio := nil;
-  FFd := AFd;
-  FServer := AIsServer;
-  FClosed := False;
-end;
-
-constructor TTlsConn.Create(ASsl: Pointer; AFd: Int; AIsServer: Boolean);
-begin
+  inherited Create(AFd, AIsServer);
   FSsl := ASsl;
-  FFd := AFd;
-  FServer := AIsServer;
-  FClosed := False;
+  FEof := False;
   FRbio := c_BIO_new(c_BIO_s_mem());
   FWbio := c_BIO_new(c_BIO_s_mem());
   { SSL_set_bio takes ownership of both BIOs; SSL_free frees them. }
   c_SSL_set_bio(FSsl, FRbio, FWbio);
 end;
 
-destructor TTlsConn.Destroy;
+destructor TOpenSSLTlsConn.Destroy;
 begin
   Self.Close();
   inherited Destroy();
 end;
 
-function TTlsConn.FlushOut: Boolean;
+function TOpenSSLTlsConn.FlushOut: Boolean;
 var
   Buf: Pointer;
   N: Int;
@@ -751,7 +805,7 @@ begin
   end;
 end;
 
-function TTlsConn.PumpIn: Int64;
+function TOpenSSLTlsConn.PumpIn: Int64;
 var
   Buf: Pointer;
   N: Int64;
@@ -760,6 +814,8 @@ begin
   Buf := GetMem(PUMP_CHUNK);
   try
     N := FiberRecvT(FFd, Buf, PUMP_CHUNK, FIoTimeoutMs);
+    if N = 0 then
+      FEof := True;
     if N > 0 then
     begin
       { Feed the ciphertext into rbio for OpenSSL to consume. }
@@ -773,7 +829,7 @@ begin
   end;
 end;
 
-function TTlsConn.DriveIo(AErr: Int): Boolean;
+function TOpenSSLTlsConn.DriveIo(AErr: Int): Boolean;
 var
   N: Int64;
 begin
@@ -801,7 +857,7 @@ begin
   end;
 end;
 
-function TTlsConn.Handshake: Boolean;
+function TOpenSSLTlsConn.Handshake: Boolean;
 var
   Rc, Err: Int;
 begin
@@ -822,13 +878,14 @@ begin
     Err := c_SSL_get_error(FSsl, Rc);
     if not Self.DriveIo(Err) then
     begin
+      FLastError := 'TLS: the handshake failed';
       Result := False;
       Exit;
     end;
   end;
 end;
 
-function TTlsConn.Read(AMaxBytes: Int): string;
+function TOpenSSLTlsConn.Read(AMaxBytes: Int): string;
 var
   Buf: Pointer;
   Rc, Err: Int;
@@ -856,6 +913,14 @@ begin
       if not Self.DriveIo(Err) then
       begin
         FClosed := True;
+        if FEof then
+        begin
+          { the transport ended with no close_notify before it }
+          FTruncated := True;
+          FLastError := 'TLS: the peer closed the connection without close_notify';
+        end
+        else
+          FLastError := 'TLS: the read failed (protocol error or timeout)';
         Exit;
       end;
     end;
@@ -864,7 +929,7 @@ begin
   end;
 end;
 
-function TTlsConn.Write(const AData: string): Boolean;
+function TOpenSSLTlsConn.Write(const AData: string): Boolean;
 var
   Total, Off: Int;
   Rc, Err: Int;
@@ -901,7 +966,7 @@ begin
   Result := True;
 end;
 
-procedure TTlsConn.Close;
+procedure TOpenSSLTlsConn.Close;
 begin
   if FClosed and (FSsl = nil) then
     Exit;
@@ -920,22 +985,16 @@ begin
 end;
 
 { ---------------------------------------------------------------------------
-  TTlsContext
+  TOpenSSLTlsContext
   --------------------------------------------------------------------------- }
 
-constructor TTlsContext.CreateBase(AIsServer: Boolean);
+constructor TOpenSSLTlsContext.Create(ACtx: Pointer; AIsServer: Boolean);
 begin
-  FCtx := nil;
-  FIsServer := AIsServer;
-end;
-
-constructor TTlsContext.Create(ACtx: Pointer; AIsServer: Boolean);
-begin
+  inherited Create(AIsServer);
   FCtx := ACtx;
-  FIsServer := AIsServer;
 end;
 
-destructor TTlsContext.Destroy;
+destructor TOpenSSLTlsContext.Destroy;
 begin
   if FCtx <> nil then
   begin
@@ -945,7 +1004,7 @@ begin
   inherited Destroy();
 end;
 
-function TTlsContext.NewConn(AFd: Int; const AHostName: string): TTlsConn;
+function TOpenSSLTlsContext.NewConn(AFd: Int; const AHostName: string): TTlsConn;
 var
   Ssl: Pointer;
 begin
@@ -959,10 +1018,10 @@ begin
     SSL_set_tlsext_host_name(Ssl, PChar(AHostName));
     c_SSL_set1_host(Ssl, PChar(AHostName));
   end;
-  Result := TTlsConn.Create(Ssl, AFd, FIsServer);
+  Result := TOpenSSLTlsConn.Create(Ssl, AFd, FIsServer);
 end;
 
-function TTlsContext.TrustCertFile(const APemPath: string): Boolean;
+function TOpenSSLTlsContext.TrustCertFile(const APemPath: string): Boolean;
 begin
   Result := c_SSL_CTX_load_verify_locations(FCtx, PChar(APemPath), nil) = 1;
 end;
@@ -994,7 +1053,7 @@ begin
   end
   else
     c_SSL_CTX_set_verify(Ctx, SSL_VERIFY_NONE, nil);
-  Result := TTlsContext.Create(Ctx, False);
+  Result := TOpenSSLTlsContext.Create(Ctx, False);
 end;
 
 function TOpenSSLProvider.CreateServerContext(const ACertPemPath, AKeyPemPath: string): TTlsContext;
@@ -1015,7 +1074,7 @@ begin
     c_SSL_CTX_free(Ctx);
     Exit(nil);
   end;
-  Result := TTlsContext.Create(Ctx, True);
+  Result := TOpenSSLTlsContext.Create(Ctx, True);
 end;
 
 procedure InstallOpenSSLProvider;

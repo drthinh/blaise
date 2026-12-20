@@ -46,6 +46,12 @@ type
       vtable, exactly like a direct accessor call does. }
     procedure TestRun_VirtualPropertyGetter_Dispatches;
     procedure TestRun_VirtualPropertySetter_Dispatches;
+    { a call through the derived class to an overload it overrides runs the
+      override: it was rejected as ambiguous between the two }
+    procedure TestRun_OverriddenOverload_CalledOnDerived;
+    { `inherited` runs the parent's overload the arguments fit, not the one
+      declared first: constructor, statement and value }
+    procedure TestRun_InheritedCall_PicksOverload;
     { A derived `overload` method must MERGE with the inherited overload set,
       not shadow it — both the base and derived variants stay callable. }
     procedure TestRun_OverloadMergeAcrossInheritance;
@@ -905,6 +911,117 @@ begin
   AssertRunsOnAll(Src,
     'local: hider' + LE + 'Self.F: hider' + LE + 'implicit: hider' + LE +
     'H.FObj: hider' + LE + 'H.FBase: base' + LE + 'H.FPlain: TPlain' + LE, 0);
+end;
+
+procedure TE2EInheritTests.TestRun_OverriddenOverload_CalledOnDerived;
+const
+  Src = '''
+    program OvrOvl;
+    type
+      TFn = reference to function(A: Int32): Int32;
+      TBase = class
+        procedure P(A: Int32); overload; virtual;
+        procedure P(const S: string; N: Int32 = 5); overload; virtual;
+        procedure P(const F: TFn); overload; virtual;
+      end;
+      TKid = class(TBase)
+        procedure P(const S: string; N: Int32 = 5); overload; override;
+        procedure P(const F: TFn); overload; override;
+      end;
+      TLast = class(TKid)
+        procedure P(A: Int32); overload; override;
+        procedure P(const S: string; N: Int32 = 5); overload; override;
+      end;
+    procedure TBase.P(A: Int32); begin WriteLn('base ', A) end;
+    procedure TBase.P(const S: string; N: Int32); begin WriteLn('base ', S, N) end;
+    procedure TBase.P(const F: TFn); begin WriteLn('base fn ', F(1)) end;
+    procedure TKid.P(const S: string; N: Int32); begin WriteLn('kid ', S, N) end;
+    procedure TKid.P(const F: TFn); begin WriteLn('kid fn ', F(1)) end;
+    procedure TLast.P(A: Int32); begin WriteLn('last ', A) end;
+    procedure TLast.P(const S: string; N: Int32); begin WriteLn('last ', S, N) end;
+    var
+      K: TKid;
+      L: TLast;
+    begin
+      K := TKid.Create();
+      K.P(1);
+      K.P('a');
+      K.P('b', 2);
+      K.P((A) -> A + 1);
+      L := TLast.Create();
+      L.P(3);
+      L.P('c');
+      L.P((A) -> A + 2);
+      K := L;
+      K.P('d', 4);
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
+  AssertRTLRunsOnAll(Src, 'base 1' + LE + 'kid a5' + LE + 'kid b2' + LE +
+    'kid fn 2' + LE + 'last 3' + LE + 'last c5' + LE + 'kid fn 3' + LE +
+    'last d4' + LE, 0);
+end;
+
+procedure TE2EInheritTests.TestRun_InheritedCall_PicksOverload;
+const
+  Src = '''
+    program InhOvl;
+    type
+      TFn = reference to function(A: Int32): Int32;
+      TBase = class
+        constructor Create(A: Int32); overload;
+        constructor Create(const S: string); overload;
+        procedure P(A: Int32); overload;
+        procedure P(const S: string; N: Int32 = 5); overload; virtual;
+        function F(A: Int32): string; overload;
+        function F(const S: string): string; overload;
+        function F(A: array of Int32): string; overload;
+        procedure Each(const AFn: TFn);
+      end;
+      TKid = class(TBase)
+        constructor Create(); overload;
+        procedure P(const S: string; N: Int32 = 5); overload; override;
+        function G(): string;
+        procedure Each(const AFn: TFn);
+      end;
+    constructor TBase.Create(A: Int32); begin WriteLn('ctor int ', A) end;
+    constructor TBase.Create(const S: string); begin WriteLn('ctor str ', S) end;
+    procedure TBase.P(A: Int32); begin WriteLn('P int ', A) end;
+    procedure TBase.P(const S: string; N: Int32); begin WriteLn('P str ', S, N) end;
+    function TBase.F(A: Int32): string; begin Result := 'int' end;
+    function TBase.F(const S: string): string; begin Result := 'str' end;
+    function TBase.F(A: array of Int32): string; begin Result := 'arr' end;
+    procedure TBase.Each(const AFn: TFn); begin WriteLn('fn ', AFn(4)) end;
+    constructor TKid.Create(); begin inherited Create('x') end;
+    procedure TKid.P(const S: string; N: Int32);
+    begin
+      inherited P(S + '!');
+      inherited P(N);
+    end;
+    function TKid.G(): string;
+    begin
+      Result := inherited F('a') + ' ' + inherited F(1) + ' ' +
+        inherited F([1, 2]);
+    end;
+    procedure TKid.Each(const AFn: TFn);
+    begin
+      inherited Each(AFn);
+      inherited Each((A) -> A * 10);
+    end;
+    var
+      K: TKid;
+    begin
+      K := TKid.Create();
+      K.P('p');
+      WriteLn(K.G());
+      K.Each((A) -> A + 1);
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit end;
+  AssertRTLRunsOnAll(Src, 'ctor str x' + LE + 'P str p!5' + LE + 'P int 5' + LE +
+    'str int arr' + LE + 'fn 5' + LE + 'fn 40' + LE, 0);
 end;
 
 initialization

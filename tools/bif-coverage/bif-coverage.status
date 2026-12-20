@@ -40,6 +40,8 @@ TIdentExpr.IsGlobal  safe
 TIdentExpr.IsThreadVar  safe
 TIdentExpr.IsImplicitSelf  safe
 TIdentExpr.IsImplicitSelfMethod  safe
+TIdentExpr.IsWeakRef  safe
+TIdentExpr.IsUnretainedRef  safe
 TIdentExpr.IsMetaclassRef  safe
 TIdentExpr.ConstArraySymbol  safe
 TIdentExpr.QualifierUnit  serialise
@@ -74,6 +76,7 @@ TFieldAccessExpr.IsCharAccess  safe
 TFieldAccessExpr.IsArrayAccess  safe
 TFieldAccessExpr.IsClassVarRead  safe
 TFieldAccessExpr.ClassVarEmitName  safe
+TFieldAccessExpr.IsWeakRef  safe
 TFieldAccessExpr.IsStaticPropGet  safe
 TFieldAccessExpr.BackingFieldRedirect  safe
 TFieldAccessExpr.LoweredSubscript  safe
@@ -219,6 +222,8 @@ TFieldAssignment.PropAccessorVSlot  safe
 TFieldAssignment.IsElemWrite  safe
 TFieldAssignment.IsClassVarWrite  safe
 TFieldAssignment.ClassVarEmitName  safe
+TFieldAssignment.ClassVarIsWeak  safe
+TFieldAssignment.ClassVarIsUnretained  safe
 TFieldAssignment.SetterCall  safe
 TFieldAssignment.MemberLine  safe
 TFieldAssignment.MemberCol  safe
@@ -289,6 +294,7 @@ TDerefExpr.Expr  serialise
 # TAddrOfExpr (uAST.pas:726)
 TAddrOfExpr.Expr  serialise
 TAddrOfExpr.ResolvedFreeRoutine  safe
+TAddrOfExpr.BorrowedStr  safe
 
 # TMethodCallStmt (uAST.pas:738)
 TMethodCallStmt.ObjectName  serialise
@@ -373,6 +379,8 @@ TVarEntry.Name  serialise
 TVarEntry.TypeRef  serialise
 TVarEntry.IsThreadVar  serialise
 TVarEntry.IsTypedConst  serialise
+TVarEntry.IsWeak  serialise
+TVarEntry.IsUnretained  serialise
 
 # TUnitInterface (uUnitInterface.pas:191)
 TUnitInterface.Name  serialise

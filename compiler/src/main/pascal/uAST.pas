@@ -110,6 +110,11 @@ type
     IsImplicitSelf:    Boolean;  { set by uSemantic — bare field name implicitly referencing Self }
     [Unretained] ImplicitFieldInfo: TObject;  { TFieldInfo — not owned; valid when IsImplicitSelf }
     IsImplicitSelfMethod: Boolean; { set by uSemantic — bare zero-arg method call on Self }
+    IsWeakRef:         Boolean;  { set by uSemantic — names a [Weak] variable or a
+                                   [Weak] field of Self: codegen reads it through
+                                   _WeakLoad, never as a plain load }
+    IsUnretainedRef:   Boolean;  { set by uSemantic -- names an [Unretained] variable
+                                   or field of Self: a slot that holds no reference }
     [Unretained] ImplicitMethodDecl:   TObject;  { TMethodDecl — not owned; set when IsImplicitSelfMethod }
     IsMetaclassRef:    Boolean;     { set by uSemantic — bare class type identifier used as
                                       metaclass value (typeinfo ptr); codegen emits
@@ -187,6 +192,9 @@ type
     IsArrayAccess: Boolean;   { set by uSemantic — PropIndexExpr subscripts an array field: R.Arr[I] }
     IsClassVarRead:   Boolean; { set by uSemantic — TypeName.StaticVar read; lower as a global load of ClassVarEmitName }
     ClassVarEmitName: string;  { mangled global label for an IsClassVarRead access }
+    IsWeakRef:        Boolean; { set by uSemantic with IsClassVarRead -- the static
+                                 var is [Weak]: codegen reads it through _WeakLoad,
+                                 never as a plain load }
     IsStaticPropGet:  Boolean; { set by uSemantic — TypeName.StaticProp read; ResolvedMethod is the static getter }
     BackingFieldRedirect: Boolean; { set by uSemantic — FieldName was rewritten from a
                                      property name to its (possibly private) backing
@@ -560,6 +568,10 @@ type
                               static var's type, for the delegated store. }
     ClassVarEmitName: string; { set with IsClassVarWrite — the mangled data-label
                               of the static var's storage slot. }
+    ClassVarIsWeak:       Boolean; { set with IsClassVarWrite — the static var is
+                                     [Weak]: the store registers the slot }
+    ClassVarIsUnretained: Boolean; { set with IsClassVarWrite — the static var is
+                                     [Unretained]: a plain store, no ARC }
     { A class-receiver SETTER write lowered by uSemantic to the ordinary
       method-call statement Recv.SetX([Index,] Value) -- with the already
       analysed value and index as its arguments -- so every value kind
@@ -773,6 +785,14 @@ type
                                     emit @<MDecl.ResolvedEmitName> instead of
                                     @<source-name>, which matters once routine
                                     names get unit-prefixed. }
+    BorrowedStr: Boolean;          { set by uSemantic for @S[I] / @R.S[I]
+                                    when the string's slot is borrowed: S is
+                                    a const parameter, or R a const record
+                                    parameter.  The slot owns no reference,
+                                    so the string is not made unique (a copy
+                                    would release a reference the slot never
+                                    held, and leak the copy); the address is
+                                    taken in the string as it is. }
     destructor Destroy; override;
   end;
 
@@ -856,7 +876,9 @@ type
     IsArrayConst:   Boolean;
     ArrayIndexType: string;   { enum type name used as index, e.g. 'TWeather' }
     ArrayElemType:  string;   { element type name, e.g. 'string', 'Integer' }
-    ArrayElements:  TStringList; { ordered list of raw element values (strings or int literals) }
+    ArrayElements:  TStringList; { ordered list of raw element values (strings or int literals);
+                                   Objects[i] <> nil marks a bare identifier
+                                   (a named constant), which semantic resolves }
     ArrayIsRangeIndexed: Boolean; { True when index is Low..High integer range }
     ArrayLowBound:  Int;
     ArrayHighBound: Int;
@@ -1287,6 +1309,10 @@ type
     { On a lifted THUNK: the counters of the counted for loops enclosing
       the literal, which its body may not write either.  Owned; nil = none. }
     ForCounterNames: TStringList;
+    { On a lifted THUNK: the enclosing routines' const parameters visible
+      at the literal, which stay read-only in its body when captured
+      (ADR-0150).  Owned; nil = none. }
+    ConstParamNames: TStringList;
     [Unretained] EnvType: TObject; { TRecordTypeDesc — synthetic env record,
                                      table-owned; nil when EnvCaptured = nil }
     IsAnonThunk: Boolean;          { set by uSemantic — lifted '__closure_<n>'
@@ -1303,17 +1329,16 @@ type
                                      as the instance's own methods are; ''
                                      outside a generic. }
     AnonViewInst: string;
-    AnonTypeParamNames: TStringList; { set by uSemantic on a THUNK lifted
-                                     while type parameters are bound (a
-                                     generic body): their names, and their
-                                     bound types in AnonTypeParamTypes (a
-                                     non-owning list of TTypeDesc).  The body
-                                     may name a parameter where
-                                     SubstActiveTypeParamsInAnonDecl does not
-                                     rewrite it (SizeOf(T)), so
-                                     DrainPendingAnonDecls binds them again;
-                                     nil outside a generic. }
-    AnonTypeParamTypes: TObjectList;
+    AnonTypeNames: TStringList;    { set by uSemantic on a THUNK: the names of
+                                     the types in scope where it was lifted
+                                     that its module does not declare -- the
+                                     enclosing routines' types, a generic
+                                     body's type parameters -- and the types
+                                     themselves in AnonTypes (a non-owning
+                                     list of TTypeDesc).
+                                     DrainPendingAnonDecls binds them again
+                                     around the body. }
+    AnonTypes: TObjectList;
     [Unretained] RecordMethodHost: TObject; { TMethodDecl — not owned; set by
                                      uSemantic on a THUNK lifted from a RECORD
                                      method: that method.  The thunk may use
@@ -1531,7 +1556,7 @@ type
     Self and is emitted as OwnerType_Method_<args>. }
   TGenericMethodInstance = class
   public
-    OwnerType:  string;       { the class/record name }
+    OwnerType:  string;       { the class/record, as TypeKeyName gives it }
     InstName:   string;       { method name with type args, e.g. 'Pick<Integer>' }
     MethodDecl: TMethodDecl;  { owned — concrete method decl with substituted types }
     constructor Create;
@@ -1773,6 +1798,15 @@ const
     array.  Its value is I; a backend emits it inline, raising a range
     error when I is outside the bounds.  No source can name it. }
   INDEX_CHECK_NAME = '__IndexCheck';
+
+  { The conversion of an array constant to a dynamic array (ADR-0151):
+    __ArrayConstCopy(C), typed as the dynamic array.  Its value is a new
+    array (refcount 1) holding a copy of C's elements, which the consumer
+    owns as it owns a function's result.  No source can name it. }
+  ARRAY_CONST_COPY_NAME = '__ArrayConstCopy';
+
+{ AExpr is a conversion the semantic pass made (ARRAY_CONST_COPY_NAME). }
+function IsArrayConstCopy(AExpr: TASTExpr): Boolean;
 
 { AExpr is an index check the semantic pass made (INDEX_CHECK_NAME). }
 function IsIndexCheck(AExpr: TASTExpr): Boolean;
@@ -2357,6 +2391,7 @@ begin
   CapturedVars.Free();
   EnvCaptured.Free();
   ForCounterNames.Free();
+  ConstParamNames.Free();
   BlockEnvCaptured.Free();
   BlockEnvTypes.Free();
   if OwnBody then Body.Free();
@@ -3330,7 +3365,8 @@ begin
   begin
     Result.ArrayElements := TStringList.Create();
     for I := 0 to ASrc.ArrayElements.Count - 1 do
-      Result.ArrayElements.Add(ASrc.ArrayElements.Strings[I]);
+      Result.ArrayElements.AddObject(ASrc.ArrayElements.Strings[I],
+        ASrc.ArrayElements.Objects[I]);
   end;
   if ASrc.IntExprTokens <> nil then
   begin
@@ -3716,6 +3752,14 @@ function IsBuiltinCall(ACall: TFuncCallExpr; const AName: string): Boolean;
 begin
   Result := not ACall.ResolvesToUserRoutine and not ACall.IsImplicitSelfMethod and
     not ACall.IsIndirectCall and SameText(ACall.Name, AName);
+end;
+
+function IsArrayConstCopy(AExpr: TASTExpr): Boolean;
+begin
+  Result := (AExpr is TFuncCallExpr) and
+    (TFuncCallExpr(AExpr).ResolvedDecl = nil) and
+    (TFuncCallExpr(AExpr).ResolvedType <> nil) and
+    IsBuiltinCall(TFuncCallExpr(AExpr), ARRAY_CONST_COPY_NAME);
 end;
 
 function IsIndexCheck(AExpr: TASTExpr): Boolean;
