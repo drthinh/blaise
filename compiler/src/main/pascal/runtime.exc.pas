@@ -98,6 +98,9 @@ procedure _SetExceptionMessageHook(AHook: Pointer);
 { The range-error hook has a setter of its own (as the convert-error hook
   does), so _SetRuntimeErrorHooks keeps its signature. }
 procedure _SetRangeErrorHook(AHook: Pointer);
+procedure _SetAccessViolationHook(AHook: Pointer);
+function  _HasAccessViolationHook: Int32;
+procedure _Raise_AccessViolation(ACode: UInt32; AAddr: UInt64);
 { A dynamic-array index outside 0..High (docs/language-rationale.adoc,
   "Dynamic Array Indices Are Always Bounds-Checked"): ERangeError through
   the installed hook, else a fatal runtime error with exit code 201, FPC's
@@ -289,6 +292,7 @@ var
   g_div_by_zero_hook: Pointer;
   g_invalid_cast_hook: Pointer;
   g_range_error_hook: Pointer;
+  g_av_hook: Pointer;
   g_exc_message_hook: Pointer;
 
 var
@@ -828,6 +832,32 @@ end;
 procedure _SetRangeErrorHook(AHook: Pointer);
 begin
   g_range_error_hook := AHook;
+end;
+
+type
+  TAccessViolationHook = procedure(ACode: UInt32; AAddr: UInt64);
+
+procedure _SetAccessViolationHook(AHook: Pointer);
+begin
+  g_av_hook := AHook;
+end;
+
+function _HasAccessViolationHook: Int32;
+begin
+  if g_av_hook <> nil then Result := 1
+  else Result := 0;
+end;
+
+procedure _Raise_AccessViolation(ACode: UInt32; AAddr: UInt64);
+var
+  Hook: TAccessViolationHook;
+begin
+  if g_av_hook <> nil then
+  begin
+    Hook := TAccessViolationHook(g_av_hook);
+    Hook(ACode, AAddr);
+  end;
+  _RuntimeError(216, 'access violation');
 end;
 
 procedure _Raise_RangeError;

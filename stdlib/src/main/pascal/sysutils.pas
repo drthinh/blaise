@@ -81,6 +81,12 @@ type
   ERangeError = class(Exception)
   end;
 
+  { Raised when a Win64 hardware access violation (0xC0000005) occurs inside
+    a try..except frame and the runtime VEH hook converts it to a catchable
+    Pascal exception. }
+  EAccessViolation = class(Exception)
+  end;
+
 { _RaiseDivByZero — raises EDivByZero('Division by zero').  The RTL's
   division-by-zero hook, installed by this unit's initialization; not
   intended for direct use.  It stays in the interface because code compiled
@@ -263,6 +269,8 @@ function _ParseWholeInt(S: Pointer; ABits: Int32; AUnsigned: Boolean;
   out AValue: UInt64): Boolean; external name '_ParseWholeInt';
 procedure _SetRangeErrorHook(AHook: Pointer);
   external name '_SetRangeErrorHook';
+procedure _SetAccessViolationHook(AHook: Pointer);
+  external name '_SetAccessViolationHook';
 procedure _SetFileErrorHook(AHook: Pointer);
   external name '_SetFileErrorHook';
 procedure _SetExceptionMessageHook(AHook: Pointer);
@@ -438,6 +446,29 @@ end;
 procedure _RaiseInvalidCast;
 begin
   raise EInvalidCast.Create('Invalid class typecast')
+end;
+
+procedure RaiseAccessViolation(ACode: UInt32; AAddr: UInt64);
+var
+  Hex: string;
+  V: UInt64;
+  Nib: Int32;
+  I: Int32;
+begin
+  Hex := '';
+  V := AAddr;
+  for I := 15 downto 0 do
+  begin
+    Nib := Int32((V shr (I * 4)) and $F);
+    if Nib < 10 then
+      Hex := Hex + Chr(48 + Nib)
+    else
+      Hex := Hex + Chr(55 + Nib);
+  end;
+  if ACode = $C0000094 then
+    raise EDivByZero.Create('Integer division by zero at 0x' + Hex)
+  else
+    raise EAccessViolation.Create('Access violation at address 0x' + Hex);
 end;
 
 { The RTL's range-error hook, installed by this unit's initialization. }
@@ -1046,6 +1077,7 @@ initialization
   _SetRuntimeErrorHooks(Pointer(@_RaiseDivByZero), Pointer(@_RaiseInvalidCast));
   _SetConvertErrorHook(Pointer(@RaiseConvertError));
   _SetRangeErrorHook(Pointer(@RaiseRangeError));
+  _SetAccessViolationHook(Pointer(@RaiseAccessViolation));
   _SetFileErrorHook(Pointer(@RaiseFileError));
   _SetExceptionMessageHook(Pointer(@ExceptionMessageOf));
 

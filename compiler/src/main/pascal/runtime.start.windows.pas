@@ -33,6 +33,10 @@ implementation
 
 function main(Argc: Int32; Argv: Pointer): Int32; external name 'main';
 procedure _RunAtExitAndExit(Code: Int32); external name '_RunAtExitAndExit';
+function _ExcGetTop: Pointer; external name '_ExcGetTop';
+function _HasAccessViolationHook: Int32; external name '_HasAccessViolationHook';
+procedure _Raise_AccessViolation(ACode: UInt32; AAddr: UInt64);
+  external name '_Raise_AccessViolation';
 function _sys_write(Fd: Int32; Buf: Pointer; Count: Int64): Int64;
   external name 'write';
 
@@ -55,6 +59,7 @@ const
   SEM_FAILCRITICALERRORS = $0001;
   SEM_NOGPFAULTERRORBOX = $0002;
   SEM_NOOPENFILEERRORBOX = $8000;
+  EXCEPTION_CONTINUE_EXECUTION = -1;
   EXCEPTION_CONTINUE_SEARCH = 0;
   { Stack kept back for the fault handler when the stack overflows. }
   HANDLER_STACK = 32768;
@@ -105,23 +110,55 @@ begin
   end;
 end;
 
+procedure _HardwareFaultTrampoline(ACode: UInt32; AAddr: UInt64); cdecl;
+begin
+  _Raise_AccessViolation(ACode, AAddr);
+end;
+
 { The fault handler.  Windows calls it with an EXCEPTION_POINTERS, whose
   first field points at the EXCEPTION_RECORD: ExceptionCode at offset 0,
-  ExceptionAddress at offset 16.  Uses only stack buffers (zero heap/ARC). }
+  ExceptionAddress at offset 16.  When a catchable hardware fault occurs
+  inside an active try..except frame and SysUtils has installed its hook,
+  redirect CONTEXT^.Rip to _HardwareFaultTrampoline so try..except can
+  catch EAccessViolation / EDivByZero.  Otherwise uses only stack buffers
+  (zero heap/ARC) and terminates with the exception code. }
 function FaultHandler(AInfo: Pointer): Int32; cdecl;
 var
-  Rec: Pointer;
+  Rec, Ctx: Pointer;
   Code: UInt32;
-  Addr, Base: UInt64;
+  Addr, Base, OldRip, NewRsp: UInt64;
+  InImage: Boolean;
   Buf: array[0..15] of Byte;
   I, D: Int;
 begin
   Result := EXCEPTION_CONTINUE_SEARCH;
   Rec := PPointer(AInfo)^;
+  Ctx := PPointer(AInfo + 8)^;
   Code := PUInt32(Rec)^;
   Addr := PUInt64(Rec + 16)^;
   Base := UInt64(ImageBase());
-  if (Addr < Base) or (Addr >= Base + ImageSize()) then Exit;
+  InImage := (Addr >= Base) and (Addr < Base + ImageSize());
+
+  if ((Code = $C0000005) or (Code = $C0000094)) and
+     (Ctx <> nil) and
+     (_ExcGetTop() <> nil) and
+     (_HasAccessViolationHook() <> 0) and
+     (InImage or (Addr = 0)) then
+  begin
+    if Addr <> 0 then
+    begin
+      OldRip := PUInt64(Ctx + $F8)^;
+      NewRsp := ((PUInt64(Ctx + $98)^ - 16) and (not UInt64(15))) - 8;
+      PUInt64(Pointer(NewRsp))^ := OldRip;
+      PUInt64(Ctx + $98)^ := NewRsp;
+    end;
+    PUInt64(Ctx + $80)^ := UInt64(Code);
+    PUInt64(Ctx + $88)^ := Addr;
+    PUInt64(Ctx + $F8)^ := UInt64(Pointer(@_HardwareFaultTrampoline));
+    Exit(EXCEPTION_CONTINUE_EXECUTION);
+  end;
+
+  if not InImage then Exit;
   case Code of
     $C0000005, $C00000FD, $C0000094, $C0000095,
     $C000001D, $C0000096, $C000008C: ;
