@@ -173,6 +173,14 @@ function _Plat_FsAccess(const APath: string; AMode: Int32): Int32;
 function _Plat_FsSetModified(const APath: string; ASec, ANSec: Int64): Int32;
 function _Plat_FsIsHidden(const APath: string): Boolean;
 function _Plat_FsMoveToTrash(const APath: string): Int32;
+function _Plat_FsOpen(const APath: string; AWrite: Boolean; ADisposition: Int32): Int32;
+function _Plat_FsPread(AFd: Int32; ABuf: Pointer; ACount, AOffset: Int64): Int64;
+function _Plat_FsPwrite(AFd: Int32; ABuf: Pointer; ACount, AOffset: Int64): Int64;
+function _Plat_FsFileSize(AFd: Int32): Int64;
+function _Plat_FsTruncate(AFd: Int32; ASize: Int64): Int32;
+function _Plat_FsSync(AFd: Int32; ADataOnly: Boolean): Int32;
+function _Plat_FsLock(AFd: Int32; AMode: Int32): Int32;
+function _Plat_FsSyncDir(const APath: string): Int32;
 function _Plat_IsTerminal(AFd: Int32): Boolean;
 function _Plat_TimeNow: Int64;
 function _Plat_TimeLocalOffsetSecs: Int32;
@@ -2070,7 +2078,7 @@ begin
     W32SetLastError(ERROR_INVALID_HANDLE);
 end;
 
-function TRtlPlatformWindows.FsOpen(const APath: string; AWrite: Boolean;
+function _Plat_FsOpen(const APath: string; AWrite: Boolean;
   ADisposition: Int32): Int32;
 var
   Access, Disposition: UInt32;
@@ -2090,7 +2098,7 @@ end;
 
 { Reading at or past the end fails with ERROR_HANDLE_EOF, which is the end
   of the file, not an error. }
-function TRtlPlatformWindows.FsPread(AFd: Int32; ABuf: Pointer;
+function _Plat_FsPread(AFd: Int32; ABuf: Pointer;
   ACount, AOffset: Int64): Int64;
 var
   H: Pointer;
@@ -2115,7 +2123,7 @@ begin
   Result := Done;
 end;
 
-function TRtlPlatformWindows.FsPwrite(AFd: Int32; ABuf: Pointer;
+function _Plat_FsPwrite(AFd: Int32; ABuf: Pointer;
   ACount, AOffset: Int64): Int64;
 var
   H: Pointer;
@@ -2136,7 +2144,7 @@ begin
   Result := Done;
 end;
 
-function TRtlPlatformWindows.FsFileSize(AFd: Int32): Int64;
+function _Plat_FsFileSize(AFd: Int32): Int64;
 var
   H: Pointer;
   Size: Int64;
@@ -2150,7 +2158,7 @@ end;
 
 { SetEndOfFile cuts or extends the file at the file pointer; a channel
   never reads the pointer, so moving it does no harm. }
-function TRtlPlatformWindows.FsTruncate(AFd: Int32; ASize: Int64): Int32;
+function _Plat_FsTruncate(AFd: Int32; ASize: Int64): Int32;
 var
   H: Pointer;
 begin
@@ -2163,7 +2171,7 @@ end;
 
 { FlushFileBuffers writes data and metadata alike; Windows has no
   data-only flush. }
-function TRtlPlatformWindows.FsSync(AFd: Int32; ADataOnly: Boolean): Int32;
+function _Plat_FsSync(AFd: Int32; ADataOnly: Boolean): Int32;
 var
   H: Pointer;
 begin
@@ -2173,7 +2181,7 @@ begin
   Result := 0;
 end;
 
-function TRtlPlatformWindows.FsLock(AFd: Int32; AMode: Int32): Int32;
+function _Plat_FsLock(AFd: Int32; AMode: Int32): Int32;
 var
   H: Pointer;
   Ov: TOverlapped;
@@ -2202,7 +2210,7 @@ begin
 end;
 
 { NTFS journals its directory entries; there is no directory flush. }
-function TRtlPlatformWindows.FsSyncDir(const APath: string): Int32;
+function _Plat_FsSyncDir(const APath: string): Int32;
 begin
   Result := 0;
 end;
@@ -3146,6 +3154,49 @@ end;
 function TRtlPlatformWindows.FsMoveToTrash(const APath: string): Int32;
 begin
   Result := _Plat_FsMoveToTrash(APath);
+end;
+
+function TRtlPlatformWindows.FsOpen(const APath: string; AWrite: Boolean;
+  ADisposition: Int32): Int32;
+begin
+  Result := _Plat_FsOpen(APath, AWrite, ADisposition);
+end;
+
+function TRtlPlatformWindows.FsPread(AFd: Int32; ABuf: Pointer;
+  ACount, AOffset: Int64): Int64;
+begin
+  Result := _Plat_FsPread(AFd, ABuf, ACount, AOffset);
+end;
+
+function TRtlPlatformWindows.FsPwrite(AFd: Int32; ABuf: Pointer;
+  ACount, AOffset: Int64): Int64;
+begin
+  Result := _Plat_FsPwrite(AFd, ABuf, ACount, AOffset);
+end;
+
+function TRtlPlatformWindows.FsFileSize(AFd: Int32): Int64;
+begin
+  Result := _Plat_FsFileSize(AFd);
+end;
+
+function TRtlPlatformWindows.FsTruncate(AFd: Int32; ASize: Int64): Int32;
+begin
+  Result := _Plat_FsTruncate(AFd, ASize);
+end;
+
+function TRtlPlatformWindows.FsSync(AFd: Int32; ADataOnly: Boolean): Int32;
+begin
+  Result := _Plat_FsSync(AFd, ADataOnly);
+end;
+
+function TRtlPlatformWindows.FsLock(AFd: Int32; AMode: Int32): Int32;
+begin
+  Result := _Plat_FsLock(AFd, AMode);
+end;
+
+function TRtlPlatformWindows.FsSyncDir(const APath: string): Int32;
+begin
+  Result := _Plat_FsSyncDir(APath);
 end;
 
 function TRtlPlatformWindows.IsTerminal(AFd: Int32): Boolean;

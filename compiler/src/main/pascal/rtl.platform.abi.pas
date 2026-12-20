@@ -211,6 +211,14 @@ function _Plat_FsAccess(const APath: string; AMode: Int32): Int32; external name
 function _Plat_FsSetModified(const APath: string; ASec, ANSec: Int64): Int32; external name '_Plat_FsSetModified';
 function _Plat_FsIsHidden(const APath: string): Boolean; external name '_Plat_FsIsHidden';
 function _Plat_FsMoveToTrash(const APath: string): Int32; external name '_Plat_FsMoveToTrash';
+function _Plat_FsOpen(const APath: string; AWrite: Boolean; ADisposition: Int32): Int32; external name '_Plat_FsOpen';
+function _Plat_FsPread(AFd: Int32; ABuf: Pointer; ACount, AOffset: Int64): Int64; external name '_Plat_FsPread';
+function _Plat_FsPwrite(AFd: Int32; ABuf: Pointer; ACount, AOffset: Int64): Int64; external name '_Plat_FsPwrite';
+function _Plat_FsFileSize(AFd: Int32): Int64; external name '_Plat_FsFileSize';
+function _Plat_FsTruncate(AFd: Int32; ASize: Int64): Int32; external name '_Plat_FsTruncate';
+function _Plat_FsSync(AFd: Int32; ADataOnly: Boolean): Int32; external name '_Plat_FsSync';
+function _Plat_FsLock(AFd: Int32; AMode: Int32): Int32; external name '_Plat_FsLock';
+function _Plat_FsSyncDir(const APath: string): Int32; external name '_Plat_FsSyncDir';
 function _Plat_IsTerminal(AFd: Int32): Boolean; external name '_Plat_IsTerminal';
 function _Plat_TimeNow: Int64; external name '_Plat_TimeNow';
 function _Plat_TimeLocalOffsetSecs: Int32; external name '_Plat_TimeLocalOffsetSecs';
@@ -575,42 +583,42 @@ end;
 
 function _FsOpen(const Path: string; AWrite, ADisposition: Int32): Int32;
 begin
-  Result := GRtlPlatform.FsOpen(Path, AWrite <> 0, ADisposition);
+  Result := _Plat_FsOpen(Path, AWrite <> 0, ADisposition);
 end;
 
 function _FsPread(Fd: Int32; Buf: Pointer; Count, Offset: Int64): Int64;
 begin
-  Result := GRtlPlatform.FsPread(Fd, Buf, Count, Offset);
+  Result := _Plat_FsPread(Fd, Buf, Count, Offset);
 end;
 
 function _FsPwrite(Fd: Int32; Buf: Pointer; Count, Offset: Int64): Int64;
 begin
-  Result := GRtlPlatform.FsPwrite(Fd, Buf, Count, Offset);
+  Result := _Plat_FsPwrite(Fd, Buf, Count, Offset);
 end;
 
 function _FsFileSize(Fd: Int32): Int64;
 begin
-  Result := GRtlPlatform.FsFileSize(Fd);
+  Result := _Plat_FsFileSize(Fd);
 end;
 
 function _FsTruncate(Fd: Int32; Size: Int64): Int32;
 begin
-  Result := GRtlPlatform.FsTruncate(Fd, Size);
+  Result := _Plat_FsTruncate(Fd, Size);
 end;
 
 function _FsSync(Fd: Int32; ADataOnly: Int32): Int32;
 begin
-  Result := GRtlPlatform.FsSync(Fd, ADataOnly <> 0);
+  Result := _Plat_FsSync(Fd, ADataOnly <> 0);
 end;
 
 function _FsLock(Fd: Int32; AMode: Int32): Int32;
 begin
-  Result := GRtlPlatform.FsLock(Fd, AMode);
+  Result := _Plat_FsLock(Fd, AMode);
 end;
 
 function _FsSyncDir(const Path: string): Int32;
 begin
-  Result := GRtlPlatform.FsSyncDir(Path);
+  Result := _Plat_FsSyncDir(Path);
 end;
 
 function _ProcSpawn(const Exe, Args, Env, Cwd: string; UseEnv: Int32;
