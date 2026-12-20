@@ -129,6 +129,11 @@ function _MemReclaimAbandoned: Int32;
   the thread exits. }
 function _MemLargeMappingCount: Int64;
 
+{ Unmap all cached large blocks on the calling thread and reclaim any
+  abandoned arenas so long-lived desktop/GUI processes return idle pages
+  to the OS promptly. }
+procedure _MemTrimCaches;
+
 implementation
 
 function  _libc_mmap(Addr: Pointer; Length: Int64; Prot, Flags, Fd: Int32;
@@ -138,6 +143,7 @@ function  _libc_munmap(Addr: Pointer; Length: Int64): Int32;
 procedure _libc_memcpy(Dst, Src: Pointer; N: Int64); external name 'memcpy';
 procedure _libc_memmove(Dst, Src: Pointer; N: Int64); external name 'memmove';
 procedure _libc_memset(Dst: Pointer; C: Int32; N: Int64); external name 'memset';
+procedure _SetThreadVarsFiniHook(AHook: Pointer); external name '_SetThreadVarsFiniHook';
 
 {$IFDEF BLAISE_MEMDEBUG}
 { Diagnostic-only: a double-free detector (BUG-20260724-arm64-classes-emit-
@@ -204,14 +210,14 @@ const
   LARGE_THRESHOLD = 2048;
   HEADER_SIZE     = 16;
   LARGE_HEADER    = 32;
-  LARGE_CACHE_MAX = 32;
+  LARGE_CACHE_MAX = 8;
   { The cache is for the churn of middling blocks (strings and arrays that
     grow).  A bigger block is unmapped when it is freed: mapping it again
-    costs little beside filling it, and a cache of 32 window-sized buffers
-    per thread kept hundreds of megabytes resident. }
-  LARGE_CACHE_BLOCK_MAX = 1024 * 1024;
+    costs little beside filling it, and a tight per-thread cap keeps idle
+    GUI/desktop processes slim. }
+  LARGE_CACHE_BLOCK_MAX = 256 * 1024;
   { Bytes of mappings one thread's cache may keep. }
-  LARGE_CACHE_BYTES_MAX = 4 * 1024 * 1024;
+  LARGE_CACHE_BYTES_MAX = 512 * 1024;
 
 { CROSS-LAYOUT INVARIANT (concurrent-allocator-design.adoc, §Data
   structures): IsLarge and GetAllocSize classify a block by reading Flags
@@ -698,6 +704,7 @@ procedure _ThreadVarArm(Node: Pointer);
 var
   N: PThreadVarNode;
 begin
+  _SetThreadVarsFiniHook(Pointer(@_ThreadVarsRelease));
   N := PThreadVarNode(Node);
   if N^.Registered = 0 then
   begin
@@ -736,29 +743,33 @@ end;
 
 function SizeClassIndex(Size: Int): Int;
 begin
-  if Size <= 16 then begin Result := 0; Exit end;
-  if Size <= 32 then begin Result := 1; Exit end;
-  if Size <= 64 then begin Result := 2; Exit end;
-  if Size <= 128 then begin Result := 3; Exit end;
-  if Size <= 256 then begin Result := 4; Exit end;
-  if Size <= 512 then begin Result := 5; Exit end;
-  if Size <= 1024 then begin Result := 6; Exit end;
-  Result := 7;
+  if Size <= 128 then
+  begin
+    if Size <= 32 then
+    begin
+      if Size <= 16 then Exit(0) else Exit(1);
+    end
+    else
+    begin
+      if Size <= 64 then Exit(2) else Exit(3);
+    end;
+  end
+  else
+  begin
+    if Size <= 512 then
+    begin
+      if Size <= 256 then Exit(4) else Exit(5);
+    end
+    else
+    begin
+      if Size <= 1024 then Exit(6) else Exit(7);
+    end;
+  end;
 end;
 
 function SizeClassBytes(Index: Int): Int;
 begin
-  case Index of
-    0: Result := 16;
-    1: Result := 32;
-    2: Result := 64;
-    3: Result := 128;
-    4: Result := 256;
-    5: Result := 512;
-    6: Result := 1024;
-  else
-    Result := 2048;
-  end;
+  Result := Int(16) shl Index;
 end;
 
 function RoundUpToClass(Size: Int): Int;
@@ -1122,6 +1133,23 @@ end;
 function _MemReclaimAbandoned: Int32;
 begin
   Result := ReclaimAbandonedSweep();
+end;
+
+procedure _MemTrimCaches;
+var
+  Node, Nxt: PLargeFreeNode;
+begin
+  Node := LargeFreeHead;
+  LargeFreeHead := nil;
+  LargeFreeCount := 0;
+  LargeFreeBytes := 0;
+  while Node <> nil do
+  begin
+    Nxt := Node^.Next;
+    LargeUnmap(Pointer(Node), Node^.TotalMapped);
+    Node := Nxt;
+  end;
+  _MemReclaimAbandoned();
 end;
 
 { ------------------------------------------------------------------ }

@@ -4,6 +4,7 @@
   SPDX-License-Identifier: Apache-2.0 WITH Swift-exception
   Licensed under the Apache License v2.0 with Runtime Library Exception.
   See LICENSE file in the project root for full license terms.
+  Modified 2026: Added -Os, --icon, --res, --rc, --frm, --rtl-lib, and WIN64_ONLY slim build.
 }
 
 program Blaise;
@@ -29,8 +30,8 @@ uses
   blaise.codegen.driver,
   blaise.codegen.native.driver,
   uUnitLoader, uDebugOPDF, uDebugFacts, uUnwindFacts, uUnitInterface, uSemanticExport, uSemanticImport,
-  uUnitInterfaceIO, uIfaceObject, uASTDump,
-  blaise.frontend.opts, uConfig, uToolchain;
+  uUnitInterfaceIO, uIfaceObject, uASTDump, uLint,
+  blaise.archive, blaise.frontend.opts, uConfig, uToolchain;
 
 type
   { Alias so existing signatures (ParseArgs out param, locals) read
@@ -40,7 +41,16 @@ type
 
 const
   Version = '0.17.0-SNAPSHOT';
+  {$IFDEF WIN64_ONLY}
+  CompilerName = 'Pascal (Windows x86-64, based on Blaise)';
+  {$ELSE}
   CompilerName = 'Blaise';
+  {$ENDIF}
+
+{$IFDEF WIN64_ONLY}
+function Win32SetConsoleOutputCP(ACodePage: UInt32): Int32; cdecl;
+  external 'kernel32' name 'SetConsoleOutputCP';
+{$ENDIF}
 
 { Build the --backend usage fragment from the registered drivers, with
   the default (bkNative) entry marked.  Keeps the flag parser and the usage
@@ -73,8 +83,15 @@ end;
 
 procedure PrintVersion;
 begin
+  {$IFDEF WIN64_ONLY}
+  Win32SetConsoleOutputCP(65001);
+  WriteLn('Pascal Compiler (Windows x86-64) v', Version);
+  WriteLn('Based on Blaise - Copyright (c) 2026 Graeme Geldenhuys (Apache-2.0)');
+  WriteLn('Windows x64 SDK & Extensions - Nguyễn Đức Thịnh (dr.nguyenducthinh@gmail.com)');
+  {$ELSE}
   WriteLn('Blaise Compiler v', Version);
   WriteLn('Copyright (c) 2026 Graeme Geldenhuys');
+  {$ENDIF}
 end;
 
 procedure PrintUsage;
@@ -109,6 +126,8 @@ begin
     'Where the compiled RTL is cached (default: beside the binary;'));
   WriteLn(FormatFlagLine('',
     'or $BLAISE_RTL_CACHE; ~/.cache/blaise/rtl when that is read-only).'));
+  WriteLn(FormatFlagLine('--rtl-lib <dir>',
+    'Precompiled RTL .a directory (source-free builds; default: ../lib).'));
   WriteLn(FormatFlagLine('--define <sym> | -d <sym>',
     'Define a conditional-compilation symbol (repeatable)'));
   WriteLn(FormatFlagLine('--backend <id>', BackendUsageLine()));
@@ -148,10 +167,50 @@ begin
     'unless C libraries/symbols are bound, then dynamic+libc with a note.'));
   WriteLn(FormatFlagLine('--dynamic',
     'Force the dynamic libc-linked binary (suppresses the auto decision)'));
+  WriteLn(FormatFlagLine('--strip',
+    'Omit ELF .symtab/.strtab sections from the linked executable'));
+  WriteLn(FormatFlagLine('--minimal-startup',
+    'Windows: omit VEH fault handler and console codepage startup'));
+  WriteLn(FormatFlagLine('--gui',
+    'Windows: emit PE GUI subsystem executable (no console window)'));
+  WriteLn(FormatFlagLine('--manifest <file>',
+    'Windows: embed custom Win32 application manifest (.rsrc)'));
+  WriteLn(FormatFlagLine('--icon <file.ico>',
+    'Windows: embed Win32 application icon (.rsrc RT_ICON / RT_GROUP_ICON)'));
+  WriteLn(FormatFlagLine('--res <file.res>',
+    'Windows: merge compiled Win32 .res resources into PE .rsrc (repeatable)'));
+  WriteLn(FormatFlagLine('--rc <file.rc>',
+    'Windows: compile .rc script with rcc.exe and merge into PE .rsrc (repeatable)'));
+  WriteLn(FormatFlagLine('--frm <file.frm>',
+    'Compile .frm UI form file via frm2pas.exe before compiling (repeatable)'));
+  WriteLn(FormatFlagLine('-O0 / -O1 / -O2 / -O3',
+    'Optimization level (-O0=none, -O1=basic, -O2=default, -O3=aggressive)'));
+  WriteLn(FormatFlagLine('-Os / -Oz',
+    'Optimize binary size (-Os=--minimal-startup --strip --no-unwind-tables, -Oz=smallest)'));
+  WriteLn(FormatFlagLine('--no-icf',
+    'Disable Safe Identical Code Folding (ICF) in the internal linker'));
+  WriteLn(FormatFlagLine('--emit-lib <file.a>',
+    'Package compiled unit .o objects (with .blaise.iface) as a static .a'));
+  WriteLn(FormatFlagLine('--lib <file.a>',
+    'Resolve units and link against a static .a archive (repeatable)'));
+  WriteLn(FormatFlagLine('--shared',
+    'Emit a shared library (.dll on Windows; uses internal PE linker)'));
   WriteLn(FormatFlagLine('--unit-cache <dir>',
     'Where per-unit .o files are written (default: alongside output)'));
+  WriteLn(FormatFlagLine('-j, --jobs <N>',
+    'Max parallel unit compile threads (default: auto, capped at 8)'));
   WriteLn(FormatFlagLine('--check',
     'Parse and analyse only: report problems, generate no code (no --output)'));
+  WriteLn(FormatFlagLine('--lint',
+    'Run AST/semantic coding-style linter after analysis (console or JSON)'));
+  WriteLn(FormatFlagLine('--lint-strict',
+    'Like --lint, but exit non-zero when lint warnings are found'));
+  WriteLn(FormatFlagLine('--lint-out <file>',
+    'Write lint report to <file> (.json emits JSON lines; else text report)'));
+  WriteLn(FormatFlagLine('--lint-disable <csv>',
+    'Disable comma-separated lint rules (e.g. LINT-004,LINT-008)'));
+  WriteLn(FormatFlagLine('--lint-max-lines <N>',
+    'Max routine body lines before LINT-008 warning (default: 180)'));
   WriteLn(FormatFlagLine('--diagnostics=json',
     'Errors and warnings as JSON objects on stdout, one per line'));
   WriteLn(FormatFlagLine('--emit-xref <file>',
@@ -172,16 +231,16 @@ begin
     'Emit OPDF debug info (.opdf.s companion file); on macOS also sign'));
   WriteLn(FormatFlagLine('',
     'with get-task-allow (consent to debugging, as Xcode Debug builds)'));
+  WriteLn(FormatFlagLine('--debug-pdb',
+    'Windows: emit CodeView RSDS debug directory and minimal .pdb sidecar'));
   WriteLn(FormatFlagLine('--entitlements <plist>',
     'macOS: sign with the entitlements in this XML plist'));
   WriteLn('');
   WriteLn('Configuration:');
   WriteLn('  blaise.cfg (next to the binary, then ~/.blaise.cfg) can set, one');
-  WriteLn('  per line: unit-path=<dir> (repeatable), rtl-src=<dir> and');
-  WriteLn('  rtl-cache=<dir>.  A relative path is resolved against the config');
-  WriteLn('  file''s directory; --rtl-src and --rtl-cache on the command line');
-  WriteLn('  override the config''s rtl-src= and rtl-cache=, and every');
-  WriteLn('  --unit-path is searched before the config''s unit-paths.');
+  WriteLn('  per line: unit-path=<dir> (repeatable), lib=<file.a> (repeatable),');
+  WriteLn('  rtl-src=<dir>, rtl-cache=<dir> and rtl-lib=<dir>.  Relative paths');
+  WriteLn('  resolve against the config file''s directory; CLI flags override.');
   WriteLn('');
   WriteLn('Environment:');
   WriteLn('  BLAISE_BACKEND=<id>  selects the backend when --backend is not given');
@@ -302,6 +361,70 @@ begin
   WriteLn(J + '}');
 end;
 
+procedure WriteLintJson(W: TLintWarning; const AFile: string);
+var
+  J: string;
+begin
+  J := '{"severity":"warning","kind":"lint","rule":' + JsonText(W.RuleId) +
+       ',"message":' + JsonText('[' + W.RuleId + '] ' + W.Message) +
+       ',"line":' + IntToStr(W.Line) + ',"col":' + IntToStr(W.Col);
+  if AFile <> '' then
+    J := J + ',"file":' + JsonText(AFile);
+  if W.UnitName <> '' then
+    J := J + ',"unit":' + JsonText(W.UnitName);
+  WriteLn(J + '}');
+end;
+
+function EmitLintResults(AFront: TFrontEndOpts; ATopUnit: TUnit;
+  AProg: TProgram; AIsUnitMode: Boolean): Int;
+var
+  Warns: TObjectList;
+  I: Int;
+  W: TLintWarning;
+  UName, AbsSrc: string;
+begin
+  Result := 0;
+  if (AFront = nil) or (not AFront.Lint) then Exit;
+  Warns := TObjectList.Create(True);
+  try
+    SetLintMaxRoutineLines(AFront.LintMaxLines);
+    if AIsUnitMode and (ATopUnit <> nil) then
+    begin
+      LintUnit(ATopUnit, Warns);
+      UName := ATopUnit.Name;
+    end
+    else if AProg <> nil then
+    begin
+      LintProgram(AProg, Warns);
+      UName := AProg.Name;
+    end
+    else
+      UName := '';
+    AbsSrc := ExpandFileName(AFront.SourceFile);
+    FilterLintWarnings(Warns, AbsSrc, AFront.LintDisable);
+    if AFront.LintOutFile <> '' then
+      WriteLintReportFile(AFront.LintOutFile, AbsSrc, UName, Warns);
+    for I := 0 to Warns.Count - 1 do
+    begin
+      W := TLintWarning(Warns.Items[I]);
+      if GDiagnosticsJson then
+        WriteLintJson(W, AbsSrc)
+      else
+        WriteLn(StdErr, 'Warning: [', W.RuleId, '] ', W.Message,
+          ' at line ', W.Line, ' col ', W.Col, ' in ', W.UnitName);
+    end;
+    if (not GDiagnosticsJson) and ((Warns.Count > 0) or (AFront.LintOutFile <> '')) then
+    begin
+      WriteLn(StdErr, '[lint] ', Warns.Count, ' warning(s) in ', UName);
+      if AFront.LintOutFile <> '' then
+        WriteLn(StdErr, '[lint] report written: ', AFront.LintOutFile);
+    end;
+    Result := Warns.Count;
+  finally
+    Warns.Free();
+  end;
+end;
+
 { The warnings so far, as JSON (text mode printed them as they came). }
 procedure ReportWarnings(ASemantic: TSemanticAnalyser);
 var
@@ -397,6 +520,11 @@ begin
   AFront.EmitAsm        := False;
   AFront.DumpAST        := False;
   AFront.Check          := False;
+  AFront.Lint           := False;
+  AFront.LintStrict     := False;
+  AFront.LintOutFile    := '';
+  AFront.LintDisable    := '';
+  AFront.LintMaxLines   := 180;
   AFront.DiagnosticsJson := False;
   AFront.Backend        := bkNative;
   AFront.BackendExplicit := False;
@@ -407,6 +535,8 @@ begin
   AFront.UnitCacheDir   := '';
   AOpts.OPDFEnabled     := False;
   AOpts.DebugMode       := False;
+  AOpts.OptLevel        := 2;
+  AOpts.OptExplicit     := False;
   AOpts.Target          := HostTarget();
   AOpts.UseInternalAsm  := False;
 
@@ -472,6 +602,25 @@ begin
       Inc(I);
       AFront.UnitCacheDir := ParamStr(I);
     end
+    else if ((Arg = '--jobs') or (Arg = '-j')) and (I < ParamCount()) then
+    begin
+      Inc(I);
+      AFront.Jobs := StrToIntDef(ParamStr(I), -1);
+      if AFront.Jobs <= 0 then
+      begin
+        WriteLn(StdErr, 'Error: --jobs expects a positive integer, got ''', ParamStr(I), '''');
+        Exit;
+      end;
+    end
+    else if (Pos('--jobs=', Arg) = 0) and (Length(Arg) > 7) then
+    begin
+      AFront.Jobs := StrToIntDef(Copy(Arg, 7, Length(Arg) - 7), -1);
+      if AFront.Jobs <= 0 then
+      begin
+        WriteLn(StdErr, 'Error: --jobs= expects a positive integer, got ''', Copy(Arg, 7, Length(Arg) - 7), '''');
+        Exit;
+      end;
+    end
     else if (Arg = '--rtl-src') and (I < ParamCount()) then
     begin
       Inc(I);
@@ -481,6 +630,11 @@ begin
     begin
       Inc(I);
       AOpts.RTLCacheDir := ParamStr(I);
+    end
+    else if (Arg = '--rtl-lib') and (I < ParamCount()) then
+    begin
+      Inc(I);
+      AOpts.RTLLibDir := ParamStr(I);
     end
     else if ((Arg = '--lib-path') or (Arg = '-Fl')) and (I < ParamCount()) then
     begin
@@ -495,6 +649,90 @@ begin
       AOpts.LinkMode := lmStatic
     else if Arg = '--dynamic' then
       AOpts.LinkMode := lmDynamic
+    else if Arg = '--strip' then
+      AOpts.Strip := True
+    else if Arg = '--minimal-startup' then
+      AOpts.MinimalStartup := True
+    else if Arg = '--gui' then
+      AOpts.GuiSubsystem := True
+    else if (Arg = '--manifest') and (I < ParamCount()) then
+    begin
+      Inc(I);
+      AOpts.ManifestFile := ParamStr(I);
+    end
+    else if (Arg = '--icon') and (I < ParamCount()) then
+    begin
+      Inc(I);
+      AOpts.IconFile := ParamStr(I);
+    end
+    else if (Arg = '--res') and (I < ParamCount()) then
+    begin
+      Inc(I);
+      if AOpts.ResFiles = nil then AOpts.ResFiles := TStringList.Create();
+      AOpts.ResFiles.Add(ParamStr(I));
+    end
+    else if (Arg = '--rc') and (I < ParamCount()) then
+    begin
+      Inc(I);
+      if AOpts.RcFiles = nil then AOpts.RcFiles := TStringList.Create();
+      AOpts.RcFiles.Add(ParamStr(I));
+    end
+    else if (Arg = '--frm') and (I < ParamCount()) then
+    begin
+      Inc(I);
+      AFront.FrmFiles.Add(ParamStr(I));
+    end
+    else if Arg = '--no-icf' then
+      AOpts.NoIcf := True
+    else if Arg = '-O0' then
+    begin
+      AOpts.OptLevel := 0;
+      AOpts.OptExplicit := True;
+      AOpts.NoIcf := True;
+    end
+    else if Arg = '-O1' then
+    begin
+      AOpts.OptLevel := 1;
+      AOpts.OptExplicit := True;
+    end
+    else if Arg = '-O2' then
+    begin
+      AOpts.OptLevel := 2;
+      AOpts.OptExplicit := True;
+    end
+    else if Arg = '-O3' then
+    begin
+      AOpts.OptLevel := 3;
+      AOpts.OptExplicit := True;
+    end
+    else if Arg = '-Os' then
+    begin
+      AOpts.OptLevel := 4;
+      AOpts.OptExplicit := True;
+      AOpts.MinimalStartup := True;
+      AOpts.Strip := True;
+      GNoUnwindTables := True;
+    end
+    else if Arg = '-Oz' then
+    begin
+      AOpts.OptLevel := 5;
+      AOpts.OptExplicit := True;
+      AOpts.MinimalStartup := True;
+      AOpts.Strip := True;
+      GNoUnwindTables := True;
+    end
+    else if Arg = '--shared' then
+      AOpts.SharedLib := True
+    else if (Arg = '--emit-lib') and (I < ParamCount()) then
+    begin
+      Inc(I);
+      AFront.EmitLibFile := ParamStr(I);
+    end
+    else if (Arg = '--lib') and (I < ParamCount()) then
+    begin
+      Inc(I);
+      AFront.StaticLibs.Add(ParamStr(I));
+    end
     else if Arg = '--emit-ir' then
     begin
       { Removed with the QBE backend: it printed QBE IR, which no longer
@@ -509,6 +747,38 @@ begin
       AFront.DumpAST := True
     else if Arg = '--check' then
       AFront.Check := True
+    else if Arg = '--lint' then
+      AFront.Lint := True
+    else if Arg = '--lint-strict' then
+    begin
+      AFront.Lint := True;
+      AFront.LintStrict := True;
+    end
+    else if (Arg = '--lint-out') and (I < ParamCount()) then
+    begin
+      Inc(I);
+      AFront.Lint := True;
+      AFront.LintOutFile := ParamStr(I);
+    end
+    else if Copy(Arg, 0, 11) = '--lint-out=' then
+    begin
+      AFront.Lint := True;
+      AFront.LintOutFile := Copy(Arg, 11, Length(Arg) - 11);
+    end
+    else if (Arg = '--lint-disable') and (I < ParamCount()) then
+    begin
+      Inc(I);
+      AFront.LintDisable := ParamStr(I);
+    end
+    else if Copy(Arg, 0, 15) = '--lint-disable=' then
+      AFront.LintDisable := Copy(Arg, 15, Length(Arg) - 15)
+    else if (Arg = '--lint-max-lines') and (I < ParamCount()) then
+    begin
+      Inc(I);
+      AFront.LintMaxLines := StrToIntDef(ParamStr(I), 180);
+    end
+    else if Copy(Arg, 0, 17) = '--lint-max-lines=' then
+      AFront.LintMaxLines := StrToIntDef(Copy(Arg, 17, Length(Arg) - 17), 180)
     else if Arg = '--print-unit-paths' then
       AFront.PrintUnitPaths := True
     else if Arg = '--diagnostics=json' then
@@ -525,6 +795,8 @@ begin
       GNoUnwindTables := True
     else if Arg = '--debug-opdf' then
       AOpts.OPDFEnabled := True
+    else if Arg = '--debug-pdb' then
+      AOpts.DebugPdb := True
     else if (Arg = '--entitlements') and (I < ParamCount()) then
     begin
       Inc(I);
@@ -608,6 +880,22 @@ begin
           '); using the default');
   end;
 
+  if not AOpts.OptExplicit then
+  begin
+    if AOpts.OPDFEnabled then
+      AOpts.OptLevel := 0
+    {$IFDEF WIN64_ONLY}
+    else if AOpts.DebugMode then
+      AOpts.OptLevel := 1
+    else
+      AOpts.OptLevel := 2;
+    {$ELSE}
+    ;
+    {$ENDIF}
+  end;
+
+  uSemantic.GOptimizeForSize := (AOpts.OptLevel = 5);
+
   if AFront.PrintUnitPaths then
     Exit(True);
   if AFront.SourceFile = '' then
@@ -616,13 +904,95 @@ begin
     Exit;
   end;
   if (not AFront.EmitAsm) and (not AFront.DumpAST) and (not AFront.Check) and
-     (AFront.OutputFile = '') and (AFront.EmitTokensFile = '') then
+     (AFront.OutputFile = '') and (AFront.EmitTokensFile = '') and
+     (AFront.EmitLibFile = '') then
   begin
-    WriteLn(StdErr, 'Error: --output is required (or use --emit-asm / --dump-ast / --check)');
+    WriteLn(StdErr, 'Error: --output is required (or use --emit-asm / --dump-ast / --check / --emit-lib)');
     Exit;
   end;
 
   Result := True;
+end;
+
+procedure AddUniquePathItem(ADest: TStringList; const APath: string);
+var
+  I: Int;
+  Full: string;
+begin
+  if (ADest = nil) or (APath = '') then Exit;
+  Full := ExpandFileName(APath);
+  for I := 0 to ADest.Count - 1 do
+    if SameText(ExpandFileName(ADest.Strings[I]), Full) then Exit;
+  ADest.Add(Full);
+end;
+
+procedure PreScanDirectives(const ASourceText, ASourceFile: string;
+  ADefines, AOutResFiles, AOutFrmFiles: TStringList;
+  out AOutIconFile, AOutAppType: string);
+var
+  Scan: TLexer;
+  Tok: TToken;
+  I: Int;
+begin
+  AOutIconFile := '';
+  AOutAppType := '';
+  Scan := TLexer.Create(ASourceText, ASourceFile);
+  Scan.DiscoverEmbedsOnly := True;
+  AddDefinesTo(Scan, ADefines);
+  try
+    repeat
+      Tok := Scan.Next();
+    until Tok.Kind = tkEOF;
+    if AOutResFiles <> nil then
+      for I := 0 to Scan.ResourceFiles.Count - 1 do
+        AddUniquePathItem(AOutResFiles, Scan.ResourceFiles.Strings[I]);
+    if AOutFrmFiles <> nil then
+      for I := 0 to Scan.FormFiles.Count - 1 do
+        AddUniquePathItem(AOutFrmFiles, Scan.FormFiles.Strings[I]);
+    AOutIconFile := Scan.IconFile;
+    AOutAppType := Scan.AppType;
+  finally
+    Scan.Free();
+  end;
+end;
+
+function RunFrm2PasList(AFrmFiles: TStringList): string;
+var
+  I: Int;
+  FrmTool, ToolErr: string;
+  Args: TStringList;
+begin
+  Result := '';
+  if (AFrmFiles = nil) or (AFrmFiles.Count = 0) then Exit;
+  FrmTool := FindSiblingTool('frm2pas.exe');
+  if FrmTool = '' then
+    Exit('form compilation requires frm2pas.exe beside the compiler binary');
+  for I := 0 to AFrmFiles.Count - 1 do
+  begin
+    if not FileExists(AFrmFiles.Strings[I]) then
+      Exit('form file not found: ' + AFrmFiles.Strings[I]);
+    Args := TStringList.Create();
+    try
+      Args.Add(AFrmFiles.Strings[I]);
+      if RunProcess(FrmTool, Args, ToolErr) <> 0 then
+        Exit('frm2pas.exe failed for ' + AFrmFiles.Strings[I] + ': ' + ToolErr);
+    finally
+      Args.Free();
+    end;
+  end;
+end;
+
+function UnitIconBaseStart(const AOutputFile: string): Int;
+var
+  S: string;
+  I: Int;
+  H: UInt32;
+begin
+  S := LowerCase(ExtractFileName(AOutputFile));
+  H := 2166136261;
+  for I := 0 to Length(S) - 1 do
+    H := (H xor UInt32(OrdAt(S, I))) * 16777619;
+  Result := 1001 + Int(H mod 200) * 100;
 end;
 
 { Lower one unit's IR to a .o through the driver, then embed the .bif.
@@ -630,7 +1000,9 @@ end;
   shared across backends, so it stays here rather than in the driver. }
 function CompileUnitToObjectSafe(ADriver: TBackendDriver;
   const AIRFile, AOutputFile, ABifFile: string;
-  AOpts: TBackendOpts): string;
+  AOpts: TBackendOpts; AResFiles: TStringList = nil): string;
+var
+  ResBytes: string;
 begin
   { Mach-O has no post-hoc embedder: inserting a section into a finished Mach-O
     means shifting every file offset in the load commands.  It does not need one
@@ -650,6 +1022,15 @@ begin
   if (ABifFile <> '') and FileExists(ABifFile) then
     if not EmbedBifInObject(AOutputFile, ABifFile, ofELF) then
       Exit('Failed to embed .bif in ' + AOutputFile);
+
+  if (AResFiles <> nil) and (AResFiles.Count > 0) then
+  begin
+    Result := CompileResListToBytes(AResFiles, AOutputFile,
+      UnitIconBaseStart(AOutputFile), ResBytes);
+    if Result <> '' then Exit;
+    if (ResBytes <> '') and (not EmbedResBytesInObject(AOutputFile, ResBytes)) then
+      Exit('Failed to embed .res in ' + AOutputFile);
+  end;
 end;
 
 { Unit-as-top-level: IR -> .o via the driver.  Stops at the object file
@@ -661,11 +1042,12 @@ end;
   the on-disk .o + iface inseparable so the loader can read the
   iface straight out of the .o without a parallel filename. }
 procedure CompileUnitToObject(ADriver: TBackendDriver;
-  const AIRFile, AOutputFile, ABifFile: string; AOpts: TBackendOpts);
+  const AIRFile, AOutputFile, ABifFile: string; AOpts: TBackendOpts;
+  AResFiles: TStringList = nil);
 var
   Err: string;
 begin
-  Err := CompileUnitToObjectSafe(ADriver, AIRFile, AOutputFile, ABifFile, AOpts);
+  Err := CompileUnitToObjectSafe(ADriver, AIRFile, AOutputFile, ABifFile, AOpts, AResFiles);
   if Err <> '' then
   begin
     WriteLn(StdErr, Err);
@@ -682,19 +1064,35 @@ type
     Error: string;
     Driver: TBackendDriver;   { set by dispatcher; supplies CreateUnitCodeGen + lowering }
     Opts: TBackendOpts;       { shared read-only opts bag, set by dispatcher }
-    { Every OTHER unit in this incremental build (source-loaded siblings and
-      prebuilt cached ifaces).  Each is compiled into its own object, so this
-      worker's codegen must reference their globals externally instead of
-      re-defining them (a unit that assigns an imported unit's global — e.g.
-      the reactor adapters' GReactorFactory registration — would otherwise
-      emit a second definition and the external link fails with a duplicate
-      symbol).  Read-only shared lists, set by the dispatcher. }
     AllUnits: TObjectList;         { TUnit siblings, includes WorkUnit itself }
     PrebuiltIfaces: TObjectList;   { TUnitInterface, may be nil }
+    { Bounded pool mode: pull tasks from shared queue until exhausted or Error <> ''. }
+    PoolUnits: TObjectList;
+    PoolIfaces: TObjectList;
+    PoolOPaths: TStringList;
+    PoolNextIdx: PInt;
+    PoolLock: TCriticalSection;
     procedure CompileUnit;
   protected
     procedure Execute; override;
   end;
+
+function ResolveMaxCompileJobs(ARequested: Int): Int;
+var
+  EnvCpu: string;
+  N: Int;
+begin
+  if ARequested > 0 then
+  begin
+    if ARequested > 32 then Exit(32);
+    Exit(ARequested);
+  end;
+  EnvCpu := Trim(GetEnvironmentVariable('NUMBER_OF_PROCESSORS'));
+  N := StrToIntDef(EnvCpu, 0);
+  if N <= 0 then N := 4;
+  if N > 8 then N := 8;
+  Result := N;
+end;
 
 { True for RTL-owned units (runtime.* / rtl.*): a lib they bind (e.g.
   runtime.thread's 'pthread') has a freestanding kernel-leaf replacement, so
@@ -845,6 +1243,7 @@ end;
 procedure TCompileWorker.Execute;
 var
   WView: TSymbolTableView;
+  Idx: Int;
 begin
   { Every worker shares SymTable, and codegen re-points its DefineOwningUnit at
     the unit being emitted -- shared, those writes raced between workers (see
@@ -853,7 +1252,28 @@ begin
   if Self.SymTable <> nil then
     WView := Self.SymTable.EnterThreadView();
   try
-    Self.CompileUnit();
+    if Self.PoolUnits = nil then
+      Self.CompileUnit()
+    else
+    begin
+      while True do
+      begin
+        Self.PoolLock.Enter();
+        try
+          Idx := Self.PoolNextIdx^;
+          if Idx < Self.PoolUnits.Count then
+            Inc(Self.PoolNextIdx^);
+        finally
+          Self.PoolLock.Leave();
+        end;
+        if Idx >= Self.PoolUnits.Count then Break;
+        Self.WorkUnit := TUnit(Self.PoolUnits.Items[Idx]);
+        Self.Iface := TUnitInterface(Self.PoolIfaces.Items[Idx]);
+        Self.OPath := Self.PoolOPaths.Strings[Idx];
+        Self.CompileUnit();
+        if Self.Error <> '' then Break;
+      end;
+    end;
   finally
     if WView <> nil then
       Self.SymTable.LeaveThreadView();
@@ -944,7 +1364,7 @@ begin
     WriteUnitInterfaceToFile(Self.Iface, WBifFile);
 
     Self.Error := CompileUnitToObjectSafe(Self.Driver,
-      WIRFile, Self.OPath, WBifFile, Self.Opts);
+      WIRFile, Self.OPath, WBifFile, Self.Opts, Self.WorkUnit.ResourceFiles);
 
     DeleteFile(WIRFile);
     DeleteFile(WBifFile);
@@ -1038,7 +1458,7 @@ end;
   the units that use it back; the caller exports its own artefact. }
 procedure AnalyseUnitsInPhases(ASemantic: TSemanticAnalyser; ALoader: TUnitLoader;
   AUnits: TObjectList; ATop: TUnit; AUnitIfaces: TObjectList;
-  AStubs: TObjectList; const AEmitIfaceDir: string);
+  AStubs: TObjectList; const AEmitIfaceDir: string; AIncludeDocs: Boolean = False);
 var
   All:       TObjectList;
   IntfDone:  TList<Boolean>;
@@ -1117,7 +1537,7 @@ begin
     begin
       I := IntfOrder[K];
       U := TUnit(All.Items[I]);
-      Iface := ExportUnitInterface(U, Built, ASemantic.GetSymbolTable());
+      Iface := ExportUnitInterface(U, Built, ASemantic.GetSymbolTable(), AIncludeDocs);
       if U = ATop then
         TopIface := Iface
       else
@@ -1156,6 +1576,13 @@ var
   ConfigPaths: TStringList;
   CfgRtlSrc:   string;
   CfgRtlCache: string;
+  CfgRtlLib:   string;
+  CfgLibs:     TStringList;
+  ExplicitRtlLib: Boolean;
+  DbgLibDir:   string;
+  DbgCand:     string;
+  RtlArchivePath: string;
+  HaveLibDup:  Boolean;
   SrcDir:      string;
   EmitAsm:     Boolean;
   DumpAST:     Boolean;
@@ -1225,13 +1652,19 @@ var
                                codebases. }
   I:        Int;
   J:        Int;
+  TopObjPath, TopIconFile, TopAppType: string;
+  LibObjs:   TStringList;
+  TopResFiles, TopFrmFiles: TStringList;
   IR:       string;
   IRFile:   string;
   LinkErr:  string;      { Driver.LinkProgram result ('' on success) }
   UnitOPath:   string;   { per-dep .o output path in incremental mode }
   UnitODir:    string;   { directory the per-dep .o/.bif files are written to }
-  Workers:  TObjectList; { TCompileWorker threads for parallel incremental }
+  Workers:  TObjectList; { TCompileWorker threads for bounded parallel incremental }
   Worker:   TCompileWorker;
+  PoolOPaths: TStringList;
+  PoolLock: TCriticalSection;
+  PoolNextIdx, PoolCount: Int;
 
 begin
   OPDFAsmFile    := '';
@@ -1313,35 +1746,95 @@ begin
   OPDFEnabled    := Opts.OPDFEnabled;
   DebugMode      := Opts.DebugMode;
   Target         := Opts.Target;
-  { An output name without an extension gets the target's executable one:
-    hello becomes hello.exe for windows-x86_64, and stays hello elsewhere. }
+  { An output name without an extension gets the target's executable one
+    (or .dll when --shared targets Windows). }
   if (OutputFile <> '') and (ExtractFileExt(OutputFile) = '') then
-    OutputFile := OutputFile + ExecutableExtension(Target);
+  begin
+    if Opts.SharedLib and (Target.OS = osWindows) then
+      OutputFile := OutputFile + '.dll'
+    else
+      OutputFile := OutputFile + ExecutableExtension(Target);
+  end;
   { UseInternalAsm is not seeded here: --assembler now flows through the
     driver's AcceptOption during the post-PickTopDriver drain, which writes
     Opts.UseInternalAsm.  Downstream link code reads Opts.UseInternalAsm
     directly. }
 
   ConfigPaths := TStringList.Create();
+  CfgLibs := TStringList.Create();
   try
-    { blaise.cfg supplies extra unit-paths and, optionally, rtl-src.  The CLI
-      takes precedence for both: a --rtl-src (already in Opts.RTLSrcDir) wins,
-      so the config sets it only when the CLI did not (CfgRtlSrc is seeded with
-      the CLI value), and the config's unit-paths are a FALLBACK searched after
-      every --unit-path.  Inserting them first let ~/.blaise.cfg's stdlib (another
-      checkout's) shadow a worktree's own, and the dev-layout config's stdlib
-      shadow the compiler sources when building the TestRunner. }
+    { blaise.cfg supplies extra unit-paths, lib= archives, and rtl-* paths. }
+    ExplicitRtlLib := (Opts.RTLLibDir <> '');
     CfgRtlSrc := Opts.RTLSrcDir;
     CfgRtlCache := Opts.RTLCacheDir;
-    LoadConfigPaths(ConfigPaths, CfgRtlSrc, CfgRtlCache);
+    CfgRtlLib := Opts.RTLLibDir;
+    DbgLibDir := '';
+    LoadConfigPaths(ConfigPaths, CfgRtlSrc, CfgRtlCache, CfgRtlLib, DbgLibDir, CfgLibs);
     if Opts.RTLSrcDir = '' then
       Opts.RTLSrcDir := CfgRtlSrc;
     if Opts.RTLCacheDir = '' then
       Opts.RTLCacheDir := CfgRtlCache;
+    if Opts.RTLLibDir = '' then
+      Opts.RTLLibDir := CfgRtlLib;
+    if (Opts.DebugMode or Opts.OPDFEnabled) and (not ExplicitRtlLib) then
+    begin
+      if DbgLibDir = '' then
+        DbgLibDir := ExpandFileName(ExtractFilePath(ExpandFileName(ParamStr(0))) + '..\lib-debug')
+      else
+        DbgLibDir := ExpandFileName(DbgLibDir);
+      if FileExists(DbgLibDir + '\librtl.a') then
+      begin
+        Opts.RTLLibDir := DbgLibDir;
+        for I := 0 to CfgLibs.Count - 1 do
+        begin
+          DbgCand := DbgLibDir + '\' + ExtractFileName(CfgLibs.Strings[I]);
+          if FileExists(DbgCand) then
+            CfgLibs.Strings[I] := DbgCand;
+        end;
+      end;
+    end;
     for I := 0 to ConfigPaths.Count - 1 do
       SearchPaths.Add(ConfigPaths.Strings[I]);
+    for I := 0 to CfgLibs.Count - 1 do
+    begin
+      HaveLibDup := False;
+      for J := 0 to Front.StaticLibs.Count - 1 do
+        if SameText(ExpandFileName(Front.StaticLibs.Strings[J]),
+                    ExpandFileName(CfgLibs.Strings[I])) then
+        begin
+          HaveLibDup := True;
+          Break;
+        end;
+      if not HaveLibDup then
+        Front.StaticLibs.Add(CfgLibs.Strings[I]);
+    end;
   finally
+    CfgLibs.Free();
     ConfigPaths.Free();
+  end;
+
+  if Opts.RTLLibDir <> '' then
+  begin
+    RtlArchivePath := IncludeTrailingPathDelimiter(ExpandFileName(Opts.RTLLibDir)) + 'librtl.a';
+    if FileExists(RtlArchivePath) then
+    begin
+      HaveLibDup := False;
+      for J := 0 to Front.StaticLibs.Count - 1 do
+        if SameText(ExpandFileName(Front.StaticLibs.Strings[J]),
+                    ExpandFileName(RtlArchivePath)) then
+        begin
+          HaveLibDup := True;
+          Break;
+        end;
+      if not HaveLibDup then
+        Front.StaticLibs.Add(RtlArchivePath);
+    end;
+  end;
+
+  if Front.StaticLibs.Count > 0 then
+  begin
+    Opts.StaticLibs := TStringList.Create();
+    Opts.StaticLibs.AddStrings(Front.StaticLibs);
   end;
 
   { The directory holding the --source file is an implicit search path, so
@@ -1479,6 +1972,16 @@ begin
     end;
   end;
 
+  if Front.FrmFiles.Count > 0 then
+  begin
+    ToolErr := RunFrm2PasList(Front.FrmFiles);
+    if ToolErr <> '' then
+    begin
+      WriteLn(StdErr, 'Error: ', ToolErr);
+      Halt(1);
+    end;
+  end;
+
   if not FileExists(SourceFile) then
   begin
     WriteLn(StdErr, 'Error: source file not found: ', SourceFile);
@@ -1494,6 +1997,21 @@ begin
       WriteLn(StdErr, 'Error reading source: ', Exception(E).Message);
       Halt(1);
     end;
+  end;
+
+  TopResFiles := TStringList.Create();
+  TopFrmFiles := TStringList.Create();
+  PreScanDirectives(Source.Text, SourceFile, Front.Defines, TopResFiles, TopFrmFiles,
+    TopIconFile, TopAppType);
+  if (TopAppType = 'GUI') and (not Opts.GuiSubsystem) then
+    Opts.GuiSubsystem := True;
+  if (TopIconFile <> '') and (Opts.IconFile = '') then
+    Opts.IconFile := TopIconFile;
+  ToolErr := RunFrm2PasList(TopFrmFiles);
+  if ToolErr <> '' then
+  begin
+    WriteLn(StdErr, 'Error: ', ToolErr);
+    Halt(1);
   end;
 
   Lexer      := nil;
@@ -1553,11 +2071,15 @@ begin
           { Both uses clauses: a unit compiled as the top level needs its
             implementation's units as much as its interface's. }
           Loader := TUnitLoader.Create(SearchPaths, Front.Defines);
+          for I := 0 to Front.StaticLibs.Count - 1 do
+            Loader.AddStaticLib(Front.StaticLibs.Strings[I]);
           Units  := Loader.LoadAllForRoot(TopUnit);
         end
         else if (Prog <> nil) and (Prog.UsedUnits.Count > 0) then
         begin
           Loader := TUnitLoader.Create(SearchPaths, Front.Defines);
+          for I := 0 to Front.StaticLibs.Count - 1 do
+            Loader.AddStaticLib(Front.StaticLibs.Strings[I]);
           Units  := Loader.LoadAll(Prog.UsedUnits);
         end;
         if Units <> nil then
@@ -1588,10 +2110,10 @@ begin
             PhaseStubs := TObjectList.Create(True);
             if IsUnitMode then
               AnalyseUnitsInPhases(Semantic, Loader, Units, TopUnit,
-                UnitIfaces, PhaseStubs, EmitIfaceDir)
+                UnitIfaces, PhaseStubs, EmitIfaceDir, DebugMode or OPDFEnabled)
             else
               AnalyseUnitsInPhases(Semantic, Loader, Units, nil,
-                UnitIfaces, PhaseStubs, EmitIfaceDir);
+                UnitIfaces, PhaseStubs, EmitIfaceDir, DebugMode or OPDFEnabled);
             TopAnalysed := IsUnitMode;
           end;
           PhaseList.Free();
@@ -1604,7 +2126,8 @@ begin
               so cross-unit type references resolve to qualified names. }
             UnitIfaces.Add(ExportUnitInterface(TUnit(Units.Items[I]),
                                                UnitIfaces,
-                                               Semantic.GetSymbolTable()));
+                                               Semantic.GetSymbolTable(),
+                                               DebugMode or OPDFEnabled));
             { Record which units this one monomorphised a generic from, so an
               incremental rebuild can spot a generic BODY edit — which leaves
               the declaring unit's interface, and so its hash, unchanged
@@ -1658,11 +2181,13 @@ begin
         { A check writes nothing. }
         if not CheckOnly then
           WriteUnitInterfaceToFile(
-            ExportUnitInterface(TopUnit, UnitIfaces, Semantic.GetSymbolTable()),
+            ExportUnitInterface(TopUnit, UnitIfaces, Semantic.GetSymbolTable(),
+              DebugMode or OPDFEnabled),
             TopIfacePath);
         if EmitIfaceDir <> '' then
           WriteUnitInterfaceToFile(
-            ExportUnitInterface(TopUnit, UnitIfaces, Semantic.GetSymbolTable()),
+            ExportUnitInterface(TopUnit, UnitIfaces, Semantic.GetSymbolTable(),
+              DebugMode or OPDFEnabled),
             IncludeTrailingPathDelimiter(EmitIfaceDir) +
               LowerCase(TopUnit.Name) + '.bif');
       end
@@ -1670,9 +2195,23 @@ begin
       begin
         Semantic.XrefSource := ExpandFileName(SourceFile);
         Semantic.Analyse(Prog);
+        if (not Opts.SharedLib) and (Prog <> nil) and (Prog.SymbolTable <> nil) then
+          Prog.SymbolTable.MarkClosedWorldLeafClasses(
+            (not Incremental) and ((Loader = nil) or (Loader.PrebuiltIfaces.Count = 0)));
       end;
       if EmitXrefFile <> '' then
         Semantic.WriteXref(EmitXrefFile);
+
+      if Front.Lint then
+      begin
+        if EmitLintResults(Front, TopUnit, Prog, IsUnitMode) > 0 then
+          if Front.LintStrict then
+          begin
+            if not GDiagnosticsJson then
+              WriteLn(StdErr, '[lint] strict mode failed');
+            Halt(1);
+          end;
+      end;
 
       if DumpAST then
       begin
@@ -1734,45 +2273,36 @@ begin
         violation otherwise). }
       WorkerDriver := GetDriver(Backend);
       Workers := TObjectList.Create(True);
+      PoolOPaths := TStringList.Create();
+      PoolLock := TCriticalSection.Create();
       try
-        { Resolve the directory the per-unit .o/.bif artefacts go in.
-          Priority: an explicit --unit-cache, else the --output file's own
-          directory.  When neither yields a directory (e.g. --output is a
-          bare filename with no path component, or omitted entirely) the
-          artefacts are written to the current directory — never to the
-          filesystem root.  ExtractFilePath returns '' for a path with no
-          directory part; IncludeTrailingPathDelimiter('') would turn that
-          into '/', anchoring the unit objects at root, so only prepend a
-          delimiter when the directory is non-empty. }
         if UnitCacheDir <> '' then
         begin
-          { Create the cache directory (and its parents) on first use, as
-            the RTL object cache already does: a --unit-cache naming a
-            directory that did not exist failed every worker with
-            "Cannot open file for writing: <dir>/<unit>.o.bif.tmp". }
           ForceDirectories(UnitCacheDir);
           UnitODir := IncludeTrailingPathDelimiter(UnitCacheDir)
         end
         else if ExtractFilePath(OutputFile) <> '' then
           UnitODir := IncludeTrailingPathDelimiter(ExtractFilePath(OutputFile))
+        else if (Front.EmitLibFile <> '') and (ExtractFilePath(Front.EmitLibFile) <> '') then
+          UnitODir := IncludeTrailingPathDelimiter(ExtractFilePath(Front.EmitLibFile))
         else
           UnitODir := '';
         for I := 0 to Units.Count - 1 do
         begin
           UnitOPath := UnitODir + LowerCase(TUnit(Units.Items[I]).Name) + '.o';
-
+          PoolOPaths.Add(UnitOPath);
+          PrebuiltObjPaths.Add(UnitOPath);
+        end;
+        PoolNextIdx := 0;
+        PoolCount := ResolveMaxCompileJobs(Front.Jobs);
+        if Units.Count < PoolCount then PoolCount := Units.Count;
+        for I := 0 to PoolCount - 1 do
+        begin
           Worker := TCompileWorker.Create(True);
-          Worker.WorkUnit := TUnit(Units.Items[I]);
-          Worker.Iface := TUnitInterface(UnitIfaces.Items[I]);
-          { In unit-mode (the top source is a `unit`) Prog is nil — the symbol
-            table comes from the semantic pass, not a program node.  Using
-            Prog.SymbolTable there dereferences nil and crashes the incremental
-            worker setup. }
           if Prog <> nil then
             Worker.SymTable := Prog.SymbolTable
           else
             Worker.SymTable := Semantic.GetSymbolTable();
-          Worker.OPath := UnitOPath;
           Worker.Driver := WorkerDriver;
           Worker.Opts := Opts;
           Worker.AllUnits := Units;
@@ -1780,8 +2310,12 @@ begin
             Worker.PrebuiltIfaces := Loader.PrebuiltIfaces
           else
             Worker.PrebuiltIfaces := nil;
+          Worker.PoolUnits := Units;
+          Worker.PoolIfaces := UnitIfaces;
+          Worker.PoolOPaths := PoolOPaths;
+          Worker.PoolNextIdx := @PoolNextIdx;
+          Worker.PoolLock := PoolLock;
           Workers.Add(Worker);
-          PrebuiltObjPaths.Add(UnitOPath);
         end;
         for I := 0 to Workers.Count - 1 do
           TCompileWorker(Workers.Items[I]).Start();
@@ -1796,6 +2330,8 @@ begin
         end;
       finally
         Workers.Free();
+        PoolOPaths.Free();
+        PoolLock.Free();
       end;
       SkipDepCodegen := True;
     end;
@@ -1927,10 +2463,12 @@ begin
     if Loader <> nil then
     begin
       for I := 0 to Loader.PrebuiltObjectPaths.Count - 1 do
-        PrebuiltObjPaths.Add(Loader.PrebuiltObjectPaths.Strings[I]);
+        if Loader.PrebuiltObjectPaths.Strings[I] <> '' then
+          PrebuiltObjPaths.Add(Loader.PrebuiltObjectPaths.Strings[I]);
       { Impl-only dependency objects: linked but not semantically imported. }
       for I := 0 to Loader.LinkOnlyObjects.Count - 1 do
-        if PrebuiltObjPaths.IndexOf(Loader.LinkOnlyObjects.Strings[I]) < 0 then
+        if (Loader.LinkOnlyObjects.Strings[I] <> '') and
+           (PrebuiltObjPaths.IndexOf(Loader.LinkOnlyObjects.Strings[I]) < 0) then
           PrebuiltObjPaths.Add(Loader.LinkOnlyObjects.Strings[I]);
     end;
     { Capture link-library deps (-l<name>) off the program AST and every used
@@ -2037,7 +2575,10 @@ begin
       have been bound to a sidecar path during the OPDF emit above, so
       refresh it onto Opts before the drivers read it. }
     Opts.OPDFAsmFile := OPDFAsmFile;
-    IRFile := ChangeFileExt(OutputFile, Driver.IRFileExt());
+    if OutputFile <> '' then
+      IRFile := ChangeFileExt(OutputFile, Driver.IRFileExt())
+    else
+      IRFile := ChangeFileExt(Front.EmitLibFile, Driver.IRFileExt());
     try
       Source := TStringList.Create();
       try
@@ -2054,16 +2595,60 @@ begin
       end;
     end;
 
-    if IsUnitMode then
+    if Front.EmitLibFile <> '' then
     begin
-      CompileUnitToObject(Driver, IRFile, OutputFile, TopIfacePath, Opts);
+      LibObjs := TStringList.Create();
+      try
+        for I := 0 to PrebuiltObjPaths.Count - 1 do
+          LibObjs.Add(PrebuiltObjPaths.Strings[I]);
+        if IsUnitMode then
+        begin
+          if UnitCacheDir <> '' then
+          begin
+            ForceDirectories(UnitCacheDir);
+            TopObjPath := IncludeTrailingPathDelimiter(UnitCacheDir) +
+              LowerCase(ChangeFileExt(ExtractFileName(SourceFile), '')) + '.o';
+          end
+          else if ExtractFilePath(Front.EmitLibFile) <> '' then
+            TopObjPath := IncludeTrailingPathDelimiter(ExtractFilePath(Front.EmitLibFile)) +
+              LowerCase(ChangeFileExt(ExtractFileName(SourceFile), '')) + '.o'
+          else
+            TopObjPath := LowerCase(ChangeFileExt(ExtractFileName(SourceFile), '')) + '.o';
+          CompileUnitToObject(Driver, IRFile, TopObjPath, TopIfacePath, Opts, TopResFiles);
+          if (TopIfacePath <> '') and FileExists(TopIfacePath) then
+            DeleteFile(TopIfacePath);
+          if LibObjs.IndexOf(TopObjPath) < 0 then
+            LibObjs.Add(TopObjPath);
+        end;
+        WriteArchiveFile(Front.EmitLibFile, LibObjs);
+      finally
+        LibObjs.Free();
+      end;
+    end
+    else if IsUnitMode and (not Opts.SharedLib) then
+    begin
+      CompileUnitToObject(Driver, IRFile, OutputFile, TopIfacePath, Opts, TopResFiles);
       if (TopIfacePath <> '') and FileExists(TopIfacePath) then
         DeleteFile(TopIfacePath);
     end
     else
     begin
+      if (TopIfacePath <> '') and FileExists(TopIfacePath) then
+        DeleteFile(TopIfacePath);
+      if (TopResFiles <> nil) and (TopResFiles.Count > 0) then
+        for I := 0 to TopResFiles.Count - 1 do
+          if LowerCase(ExtractFileExt(TopResFiles.Strings[I])) = '.res' then
+          begin
+            if Opts.ResFiles = nil then Opts.ResFiles := TStringList.Create();
+            AddUniquePathItem(Opts.ResFiles, TopResFiles.Strings[I]);
+          end
+          else if LowerCase(ExtractFileExt(TopResFiles.Strings[I])) = '.rc' then
+          begin
+            if Opts.RcFiles = nil then Opts.RcFiles := TStringList.Create();
+            AddUniquePathItem(Opts.RcFiles, TopResFiles.Strings[I]);
+          end;
       { Auto-discovered prebuilt dep object paths feed straight into the
-        link line. }
+        link line (also used by --shared for Windows DLL emission). }
       LinkErr := Driver.LinkProgram(IRFile, OutputFile, Opts, PrebuiltObjPaths);
       if LinkErr <> '' then
       begin

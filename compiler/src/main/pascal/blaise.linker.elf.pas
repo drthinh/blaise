@@ -118,6 +118,7 @@ type
     SecIndex: Int;        { ELF section index within that object }
     Merged:   TMergedSection; { destination (not owned) }
     Offset:   Int64;          { offset of the contribution }
+    Folded:   Boolean;        { True when folded via ICF onto an earlier section }
   end;
 
   TSectionMerger = class
@@ -125,14 +126,21 @@ type
     FMerged:     TList<TMergedSection>;
     FPlacements: TList<TSectionPlacement>;
     function GetOrCreate(ASec: TRdSection): TMergedSection;
-    function WantSection(ASec: TRdSection): Boolean;
   public
+    function WantSection(ASec: TRdSection): Boolean;
     constructor Create;
     destructor Destroy; override;
 
     { Merge every wanted section of AObj.  AObjIndex tags the
       placements; callers number their inputs sequentially. }
     procedure AddObject(AObjIndex: Int; AObj: TElfObjectFile);
+    procedure AddObjectFiltered(AObjIndex: Int; AObj: TElfObjectFile;
+      const ALive: array of Boolean; ASecBase: Int);
+    function AddSingleSection(AObjIndex: Int; AObj: TElfObjectFile;
+      ASecIndex: Int): TSectionPlacement;
+    procedure AddPlacementFolded(AObjIndex, ASecIndex: Int;
+      ATarget: TSectionPlacement);
+    function EnsureUnwindSection: TMergedSection;
 
     function FindMerged(const AName: string): TMergedSection;
     { Placement of input object AObjIndex's section ASecIndex, or nil
@@ -212,6 +220,11 @@ type
     FAddrOf:   TList<Int64>;            { virtual base addr per FSecAddr entry }
     FEntry:    Int64;
     FDynamic:  Boolean;
+    FGcDone:   Boolean;
+    FSecFirst: TList<Int>;
+    FLiveSec:  array of Boolean;
+    FWantUnwindBounds: Boolean;
+    FCatchAllUnwOff:   Int;
 
     { Phase C dynamic linking state }
     FPltEntries:  TList<TPltEntry>;     { external symbols needing PLT }
@@ -289,7 +302,11 @@ type
     function ObjectsDefine(const AName: string): Boolean;
     procedure PatchExportedDynSyms;
     function EmitDynExecutable(AEntry: Int64): string;
+    procedure EnsureMergedForGc(const AEntryName: string);
   public
+    GcSections: Boolean;
+    FoldIdentical: Boolean;
+    Strip: Boolean;
     constructor Create; overload;
     constructor Create(ATarget: TLinkTarget); overload;  { borrows target }
     destructor Destroy; override;
@@ -458,25 +475,43 @@ begin
     Result := Pos('.opdf', ASec.Name) = 0;
 end;
 
+function CanonicalSectionName(const AName: string): string;
+begin
+  if Pos('.text.', AName) = 0 then
+    Result := '.text'
+  else if Pos('.rodata.', AName) = 0 then
+    Result := '.rodata'
+  else if Pos('.data.', AName) = 0 then
+    Result := '.data'
+  else if Pos('.bss.', AName) = 0 then
+    Result := '.bss'
+  else if Pos('blaise_unwind.', AName) = 0 then
+    Result := 'blaise_unwind'
+  else
+    Result := AName;
+end;
+
 function TSectionMerger.GetOrCreate(ASec: TRdSection): TMergedSection;
 var
   I: Int;
   M: TMergedSection;
+  CanName: string;
 begin
+  CanName := CanonicalSectionName(ASec.Name);
   for I := 0 to FMerged.Count - 1 do
   begin
     M := FMerged.Get(I);
-    if M.Name = ASec.Name then
+    if M.Name = CanName then
     begin
       if (M.ShType = SHT_NOBITS) <> (ASec.ShType = SHT_NOBITS) then
-        raise ELinker.Create('section ' + ASec.Name
+        raise ELinker.Create('section ' + CanName
           + ': NOBITS and PROGBITS contributions cannot be merged');
       Result := M;
       Exit;
     end;
   end;
   M := TMergedSection.Create();
-  M.Name := ASec.Name;
+  M.Name := CanName;
   M.ShType := ASec.ShType;
   M.Flags := ASec.Flags;
   M.Align := 1;
@@ -520,6 +555,88 @@ begin
     FPlacements.Add(P);
     M.Size := Aligned + Sec.Size;
   end;
+end;
+
+procedure TSectionMerger.AddObjectFiltered(AObjIndex: Int; AObj: TElfObjectFile;
+  const ALive: array of Boolean; ASecBase: Int);
+var
+  I: Int;
+  Sec: TRdSection;
+begin
+  for I := 0 to AObj.Sections.Count - 1 do
+  begin
+    if not ALive[ASecBase + I] then Continue;
+    Sec := AObj.Sections.Get(I);
+    if not Self.WantSection(Sec) then Continue;
+    Self.AddSingleSection(AObjIndex, AObj, I);
+  end;
+end;
+
+function TSectionMerger.AddSingleSection(AObjIndex: Int; AObj: TElfObjectFile;
+  ASecIndex: Int): TSectionPlacement;
+var
+  Sec: TRdSection;
+  M: TMergedSection;
+  P: TSectionPlacement;
+  Aligned, SecAlign: Int64;
+begin
+  Sec := AObj.Sections.Get(ASecIndex);
+  M := Self.GetOrCreate(Sec);
+  SecAlign := Sec.AddrAlign;
+  if SecAlign < 1 then SecAlign := 1;
+  if SecAlign > M.Align then M.Align := SecAlign;
+
+  Aligned := LkAlignUp(M.Size, SecAlign);
+  if M.ShType <> SHT_NOBITS then
+  begin
+    if Aligned > M.Size then
+      M.Data := M.Data + LkZeros(Aligned - M.Size);
+    M.Data := M.Data + Sec.Data;
+  end;
+  P := TSectionPlacement.Create();
+  P.ObjIndex := AObjIndex;
+  P.SecIndex := ASecIndex;
+  P.Merged := M;
+  P.Offset := Aligned;
+  P.Folded := False;
+  FPlacements.Add(P);
+  M.Size := Aligned + Sec.Size;
+  Result := P;
+end;
+
+procedure TSectionMerger.AddPlacementFolded(AObjIndex, ASecIndex: Int;
+  ATarget: TSectionPlacement);
+var
+  P: TSectionPlacement;
+begin
+  P := TSectionPlacement.Create();
+  P.ObjIndex := AObjIndex;
+  P.SecIndex := ASecIndex;
+  P.Merged := ATarget.Merged;
+  P.Offset := ATarget.Offset;
+  P.Folded := True;
+  FPlacements.Add(P);
+end;
+
+function TSectionMerger.EnsureUnwindSection: TMergedSection;
+var
+  M: TMergedSection;
+begin
+  M := Self.FindMerged('blaise_unwind');
+  if M <> nil then
+  begin
+    Result := M;
+    Exit;
+  end;
+  M := TMergedSection.Create();
+  M.Name := 'blaise_unwind';
+  M.ShType := SHT_PROGBITS;
+  M.Flags := SHF_ALLOC;
+  M.Align := 8;
+  M.Data := '';
+  M.Size := 0;
+  FMerged.Add(M);
+  Result := M;
 end;
 
 function TSectionMerger.FindMerged(const AName: string): TMergedSection;
@@ -759,6 +876,13 @@ begin
   FTarget := ATarget;
   FOwnTarget := False;
   FDynamic := False;
+  GcSections := False;
+  FoldIdentical := False;
+  Strip := False;
+  FGcDone := False;
+  FSecFirst := TList<Int>.Create();
+  FWantUnwindBounds := False;
+  FCatchAllUnwOff := -1;
   FObjects := TList<TElfObjectFile>.Create();
   FOwned := TList<TElfObjectFile>.Create();
   FMerger := TSectionMerger.Create();
@@ -809,6 +933,7 @@ begin
   FAddrOf.Free();
   FSecAddr.Free();           { sections owned by FMerger }
   FMerger.Free();
+  FSecFirst.Free();
   for I := 0 to FOwned.Count - 1 do
     FOwned.Get(I).Free();
   FOwned.Free();
@@ -820,7 +945,8 @@ end;
 
 procedure TLinker.AddObject(AObj: TElfObjectFile);
 begin
-  FMerger.AddObject(FObjects.Count, AObj);
+  if not GcSections then
+    FMerger.AddObject(FObjects.Count, AObj);
   FObjects.Add(AObj);
 end;
 
@@ -1247,18 +1373,457 @@ end;
   any object.  Each such symbol becomes a PLT entry (for function
   calls via the dynamic linker).  Does not require BuildSymbols —
   scans raw object symbol tables directly. }
+procedure TLinker.EnsureMergedForGc(const AEntryName: string);
+var
+  Oi, Si, Ri, Flat, TotalSecs, TotalRelocs, CurFlat, TargetFlat, QHead: Int;
+  Obj: TElfObjectFile;
+  Sec: TRdSection;
+  Sym: TRdSymbol;
+  Rel: TRdReloc;
+  FlatObj, FlatSec: array of Int;
+  SymDefFlat: TDictionary<string, Int>;
+  SymDefWeak: TDictionary<string, Boolean>;
+  PrevFlat, EdgeIdx, TargetOi: Int;
+  PrevWeak, IsWeak, FoundAnchor: Boolean;
+  SecQueue, UnwNext, UnwTarget: TList<Int>;
+  FlatRelHead, RelNext, RelIdxArr, UnwHead: array of Int;
+  UnwM: TMergedSection;
+  AlignedUnw: Int64;
+  CanonMap: TDictionary<string, TSectionPlacement>;
+  Pl, CanonPl: TSectionPlacement;
+  IcfKey: string;
+
+  function IsRttiRoDataName(const AN: string): Boolean;
+  begin
+    Result := (Pos('typeinfo_', AN) >= 0) or (Pos('vtable_', AN) >= 0) or
+              (Pos('itab_', AN) >= 0) or (Pos('impllist_', AN) >= 0) or
+              (Pos('class_', AN) >= 0);
+  end;
+
+  function BuildElfIcfKey(AObjIdx, ASecIdx, AFlat: Int;
+    out AKey: string): Boolean;
+  var
+    O: TElfObjectFile;
+    S: TRdSection;
+    Ei: Int;
+    Rl: TRdReloc;
+    Sy: TRdSymbol;
+    RelSig, Tag: string;
+  begin
+    Result := False;
+    AKey := '';
+    O := FObjects.Get(AObjIdx);
+    S := O.Sections.Get(ASecIdx);
+    if (S.Size = 0) or (S.AddrAlign > 16) or (S.ShType = SHT_NOBITS) then Exit;
+    if Pos('.text.', S.Name) = 0 then
+    begin
+      if UnwHead[AFlat] >= 0 then Exit; { Keep routines with unwind info unmerged }
+    end
+    else if Pos('.rodata.', S.Name) = 0 then
+    begin
+      if IsRttiRoDataName(S.Name) then Exit;
+    end
+    else
+      Exit;
+
+    RelSig := '';
+    Ei := FlatRelHead[AFlat];
+    while Ei >= 0 do
+    begin
+      Rl := O.Relocs.Get(RelIdxArr[Ei]);
+      Sy := O.Symbols.Get(Rl.SymIndex);
+      if Sy.Bind = STB_LOCAL then
+      begin
+        if (Sy.Shndx = ASecIdx) and (Sy.Shndx <> SHN_UNDEF) and
+           (Sy.Shndx <> SHN_ABS) and (Sy.Shndx <> SHN_COMMON) then
+          Tag := 'L:' + IntToStr(Sy.Value)
+        else
+          Exit;
+      end
+      else if Sy.Shndx = SHN_ABS then
+        Tag := 'A:' + IntToStr(Sy.Value)
+      else
+      begin
+        if Sy.Name = '' then Exit;
+        Tag := 'G:' + Sy.Name;
+      end;
+      RelSig := RelSig + IntToStr(Rl.Offset) + ':' + IntToStr(Rl.RelocType) +
+        ':' + IntToStr(Rl.Addend) + ':' + Tag + ';';
+      Ei := RelNext[Ei];
+    end;
+    if Pos('.text.', S.Name) = 0 then
+      Tag := 'T'
+    else
+      Tag := 'R';
+    AKey := Tag + ':' + IntToStr(S.AddrAlign) + ':' + IntToStr(S.Size) + ':' +
+      RelSig + #0 + S.Data;
+    Result := True;
+  end;
+
+  procedure EnqueueSec(AFlat: Int);
+  begin
+    if (AFlat < 0) or (AFlat >= TotalSecs) then Exit;
+    if FLiveSec[AFlat] then Exit;
+    if not FMerger.WantSection(
+         FObjects.Get(FlatObj[AFlat]).Sections.Get(FlatSec[AFlat])) then
+      Exit;
+    FLiveSec[AFlat] := True;
+    SecQueue.Add(AFlat);
+  end;
+
+  procedure AddUnwEdge(ATargetFlat, AUnwFlat: Int);
+  var
+    E: Int;
+  begin
+    if (ATargetFlat < 0) or (ATargetFlat >= TotalSecs) then Exit;
+    E := UnwTarget.Count;
+    UnwTarget.Add(AUnwFlat);
+    UnwNext.Add(UnwHead[ATargetFlat]);
+    UnwHead[ATargetFlat] := E;
+  end;
+
+begin
+  if (not GcSections) or FGcDone then Exit;
+  FGcDone := True;
+
+  FSecFirst.Clear();
+  TotalSecs := 0;
+  TotalRelocs := 0;
+  for Oi := 0 to FObjects.Count - 1 do
+  begin
+    Obj := FObjects.Get(Oi);
+    FSecFirst.Add(TotalSecs);
+    TotalSecs := TotalSecs + Obj.Sections.Count;
+    TotalRelocs := TotalRelocs + Obj.Relocs.Count;
+  end;
+
+  SetLength(FLiveSec, TotalSecs);
+  SetLength(FlatObj, TotalSecs);
+  SetLength(FlatSec, TotalSecs);
+  for Oi := 0 to FObjects.Count - 1 do
+  begin
+    Obj := FObjects.Get(Oi);
+    for Si := 0 to Obj.Sections.Count - 1 do
+    begin
+      Flat := FSecFirst.Get(Oi) + Si;
+      FLiveSec[Flat] := False;
+      FlatObj[Flat] := Oi;
+      FlatSec[Flat] := Si;
+    end;
+  end;
+  FWantUnwindBounds := False;
+  FCatchAllUnwOff := -1;
+
+  SymDefFlat := TDictionary<string, Int>.Create();
+  SymDefWeak := TDictionary<string, Boolean>.Create();
+  SecQueue := TList<Int>.Create();
+  UnwNext := TList<Int>.Create();
+  UnwTarget := TList<Int>.Create();
+  try
+    SetLength(FlatRelHead, TotalSecs);
+    SetLength(UnwHead, TotalSecs);
+    for Flat := 0 to TotalSecs - 1 do
+    begin
+      FlatRelHead[Flat] := -1;
+      UnwHead[Flat] := -1;
+    end;
+    SetLength(RelNext, TotalRelocs);
+    SetLength(RelIdxArr, TotalRelocs);
+    Ri := 0;
+    for Oi := 0 to FObjects.Count - 1 do
+    begin
+      Obj := FObjects.Get(Oi);
+      for Si := 0 to Obj.Relocs.Count - 1 do
+      begin
+        Rel := Obj.Relocs.Get(Si);
+        if (Rel.TargetSection >= 0) and
+           (Rel.TargetSection < Obj.Sections.Count) then
+        begin
+          Flat := FSecFirst.Get(Oi) + Rel.TargetSection;
+          RelIdxArr[Ri] := Si;
+          RelNext[Ri] := FlatRelHead[Flat];
+          FlatRelHead[Flat] := Ri;
+        end
+        else
+        begin
+          RelIdxArr[Ri] := -1;
+          RelNext[Ri] := -1;
+        end;
+        Inc(Ri);
+      end;
+    end;
+
+    { Canonical global/weak definition map (strong overrides weak, first strong wins) }
+    for Oi := 0 to FObjects.Count - 1 do
+    begin
+      Obj := FObjects.Get(Oi);
+      for Si := 0 to Obj.Symbols.Count - 1 do
+      begin
+        Sym := Obj.Symbols.Get(Si);
+        if (Sym.Bind <> STB_GLOBAL) and (Sym.Bind <> STB_WEAK) then Continue;
+        if (Sym.Name = '') or (Sym.Shndx = SHN_UNDEF) or
+           (Sym.Shndx = SHN_COMMON) or (Sym.Shndx = SHN_ABS) then Continue;
+        if Sym.Shndx >= Obj.Sections.Count then Continue;
+        if not FMerger.WantSection(Obj.Sections.Get(Sym.Shndx)) then Continue;
+        Flat := FSecFirst.Get(Oi) + Sym.Shndx;
+        IsWeak := Sym.Bind = STB_WEAK;
+        if SymDefFlat.TryGetValue(Sym.Name, PrevFlat) then
+        begin
+          PrevWeak := SymDefWeak.GetItem(Sym.Name);
+          if PrevWeak and (not IsWeak) then
+          begin
+            SymDefFlat.SetItem(Sym.Name, Flat);
+            SymDefWeak.SetItem(Sym.Name, False);
+          end;
+        end
+        else
+        begin
+          SymDefFlat.Add(Sym.Name, Flat);
+          SymDefWeak.Add(Sym.Name, IsWeak);
+        end;
+      end;
+    end;
+
+    { Reverse-unwind edges: .text.<Sym> -> blaise_unwind.<Sym> (anchor @ offset 8) }
+    for Oi := 0 to FObjects.Count - 1 do
+    begin
+      Obj := FObjects.Get(Oi);
+      for Si := 0 to Obj.Sections.Count - 1 do
+      begin
+        Sec := Obj.Sections.Get(Si);
+        if (Sec.Name <> 'blaise_unwind') and
+           (Pos('blaise_unwind.', Sec.Name) <> 0) then Continue;
+        Flat := FSecFirst.Get(Oi) + Si;
+        FoundAnchor := False;
+        EdgeIdx := FlatRelHead[Flat];
+        while EdgeIdx >= 0 do
+        begin
+          Rel := Obj.Relocs.Get(RelIdxArr[EdgeIdx]);
+          if Rel.Offset = 8 then
+          begin
+            Sym := Obj.Symbols.Get(Rel.SymIndex);
+            TargetFlat := -1;
+            if (Sym.Shndx <> SHN_UNDEF) and (Sym.Shndx <> SHN_ABS) and
+               (Sym.Shndx <> SHN_COMMON) then
+            begin
+              if (Sym.Bind <> STB_LOCAL) and
+                 SymDefFlat.TryGetValue(Sym.Name, PrevFlat) then
+                TargetFlat := PrevFlat
+              else if Sym.Shndx < Obj.Sections.Count then
+                TargetFlat := FSecFirst.Get(Oi) + Sym.Shndx;
+            end
+            else if (Sym.Shndx = SHN_UNDEF) and
+                    SymDefFlat.TryGetValue(Sym.Name, PrevFlat) then
+              TargetFlat := PrevFlat;
+            if TargetFlat >= 0 then
+            begin
+              AddUnwEdge(TargetFlat, Flat);
+              FoundAnchor := True;
+            end;
+            Break;
+          end;
+          EdgeIdx := RelNext[EdgeIdx];
+        end;
+        if (not FoundAnchor) and (Sec.Name = 'blaise_unwind') and
+           (Sec.Size > 0) then
+          for TargetOi := 0 to Obj.Sections.Count - 1 do
+            if Obj.Sections.Get(TargetOi).Name = '.text' then
+              AddUnwEdge(FSecFirst.Get(Oi) + TargetOi, Flat);
+      end;
+    end;
+
+    { Seed GC roots: entry symbol, .init_array/.fini_array/.opdf*, and CrtExports }
+    if SymDefFlat.TryGetValue(AEntryName, TargetFlat) then
+      EnqueueSec(TargetFlat);
+    for Oi := 0 to FObjects.Count - 1 do
+    begin
+      Obj := FObjects.Get(Oi);
+      for Si := 0 to Obj.Sections.Count - 1 do
+      begin
+        Sec := Obj.Sections.Get(Si);
+        if (Sec.Name = '.init_array') or (Pos('.init_array.', Sec.Name) = 0) or
+           (Sec.Name = '.fini_array') or (Pos('.fini_array.', Sec.Name) = 0) or
+           (Pos('.opdf', Sec.Name) = 0) then
+          EnqueueSec(FSecFirst.Get(Oi) + Si);
+      end;
+    end;
+    for Si := 0 to FTarget.CrtExports.Count - 1 do
+      if SymDefFlat.TryGetValue(FTarget.CrtExports.Get(Si), TargetFlat) then
+        EnqueueSec(TargetFlat);
+
+    { BFS over section relocations and reverse-unwind edges }
+    QHead := 0;
+    while QHead < SecQueue.Count do
+    begin
+      CurFlat := SecQueue.Get(QHead);
+      Inc(QHead);
+      Oi := FlatObj[CurFlat];
+      Obj := FObjects.Get(Oi);
+
+      EdgeIdx := FlatRelHead[CurFlat];
+      while EdgeIdx >= 0 do
+      begin
+        Rel := Obj.Relocs.Get(RelIdxArr[EdgeIdx]);
+        Sym := Obj.Symbols.Get(Rel.SymIndex);
+        if (Sym.Name = '__start_blaise_unwind') or
+           (Sym.Name = '__stop_blaise_unwind') then
+          FWantUnwindBounds := True;
+        if Sym.Shndx <> SHN_ABS then
+        begin
+          if Sym.Shndx <> SHN_UNDEF then
+          begin
+            if (Sym.Bind <> STB_LOCAL) and
+               SymDefFlat.TryGetValue(Sym.Name, TargetFlat) then
+              EnqueueSec(TargetFlat)
+            else if Sym.Shndx < Obj.Sections.Count then
+              EnqueueSec(FSecFirst.Get(Oi) + Sym.Shndx);
+          end
+          else if Sym.Name <> '' then
+          begin
+            if SymDefFlat.TryGetValue(Sym.Name, TargetFlat) then
+              EnqueueSec(TargetFlat);
+          end;
+        end;
+        EdgeIdx := RelNext[EdgeIdx];
+      end;
+
+      EdgeIdx := UnwHead[CurFlat];
+      while EdgeIdx >= 0 do
+      begin
+        EnqueueSec(UnwTarget.Get(EdgeIdx));
+        EdgeIdx := UnwNext.Get(EdgeIdx);
+      end;
+    end;
+    if not FoldIdentical then
+    begin
+      for Oi := 0 to FObjects.Count - 1 do
+        FMerger.AddObjectFiltered(Oi, FObjects.Get(Oi), FLiveSec, FSecFirst.Get(Oi));
+    end
+    else
+    begin
+      CanonMap := TDictionary<string, TSectionPlacement>.Create();
+      try
+        for Oi := 0 to FObjects.Count - 1 do
+        begin
+          Obj := FObjects.Get(Oi);
+          for Si := 0 to Obj.Sections.Count - 1 do
+          begin
+            Flat := FSecFirst.Get(Oi) + Si;
+            if not FLiveSec[Flat] then Continue;
+            Sec := Obj.Sections.Get(Si);
+            if not FMerger.WantSection(Sec) then Continue;
+            if BuildElfIcfKey(Oi, Si, Flat, IcfKey) then
+            begin
+              if CanonMap.TryGetValue(IcfKey, CanonPl) then
+                FMerger.AddPlacementFolded(Oi, Si, CanonPl)
+              else
+              begin
+                Pl := FMerger.AddSingleSection(Oi, Obj, Si);
+                CanonMap.Add(IcfKey, Pl);
+              end;
+            end
+            else
+              FMerger.AddSingleSection(Oi, Obj, Si);
+          end;
+        end;
+      finally
+        CanonMap.Free();
+      end;
+    end;
+  finally
+    UnwTarget.Free();
+    UnwNext.Free();
+    SecQueue.Free();
+    SymDefWeak.Free();
+    SymDefFlat.Free();
+  end;
+
+  if FWantUnwindBounds then
+  begin
+    UnwM := FMerger.EnsureUnwindSection();
+    AlignedUnw := LkAlignUp(UnwM.Size, 8);
+    if AlignedUnw > UnwM.Size then
+      UnwM.Data := UnwM.Data + LkZeros(AlignedUnw - UnwM.Size);
+    UnwM.Size := AlignedUnw;
+    if UnwM.Align < 8 then UnwM.Align := 8;
+    FCatchAllUnwOff := Int32(UnwM.Size);
+    UnwM.Data := UnwM.Data + 'BUW1' + LkLE(1, 4) + LkLE(0, 8) + LkLE(0, 8) +
+      LkLE(0, 4) + LkLE(0, 4);
+    UnwM.Size := UnwM.Size + 32;
+  end;
+end;
+
 procedure TLinker.CollectExternals;
 var
-  Oi, Si, Di, Dsi: Int;
+  Oi, Si, Di, Dsi, Ri: Int;
   Obj, DefObj: TElfObjectFile;
   Sym, DefSym: TRdSymbol;
+  Rel: TRdReloc;
   PE: TPltEntry;
-  Seen: TDictionary<string, Boolean>;
+  Seen, LiveDefs: TDictionary<string, Boolean>;
   Dummy: Boolean;
   Found: Boolean;
 begin
   Seen := TDictionary<string, Boolean>.Create();
   try
+    if GcSections then
+    begin
+      LiveDefs := TDictionary<string, Boolean>.Create();
+      try
+        for Di := 0 to FObjects.Count - 1 do
+        begin
+          DefObj := FObjects.Get(Di);
+          for Dsi := 0 to DefObj.Symbols.Count - 1 do
+          begin
+            DefSym := DefObj.Symbols.Get(Dsi);
+            if (DefSym.Name <> '') and (DefSym.Shndx <> SHN_UNDEF) and
+               (DefSym.Shndx <> SHN_COMMON) then
+            begin
+              if (DefSym.Shndx = SHN_ABS) or
+                 ((DefSym.Shndx < DefObj.Sections.Count) and
+                  FLiveSec[FSecFirst.Get(Di) + DefSym.Shndx]) then
+              begin
+                if not LiveDefs.ContainsKey(DefSym.Name) then
+                  LiveDefs.Add(DefSym.Name, True);
+              end;
+            end;
+          end;
+        end;
+
+        for Oi := 0 to FObjects.Count - 1 do
+        begin
+          Obj := FObjects.Get(Oi);
+          for Ri := 0 to Obj.Relocs.Count - 1 do
+          begin
+            Rel := Obj.Relocs.Get(Ri);
+            if Rel.RelocType = R_X86_64_NONE then Continue;
+            if (Rel.TargetSection < 0) or
+               (Rel.TargetSection >= Obj.Sections.Count) then Continue;
+            if not FLiveSec[FSecFirst.Get(Oi) + Rel.TargetSection] then Continue;
+            Sym := Obj.Symbols.Get(Rel.SymIndex);
+            if Sym.Shndx <> SHN_UNDEF then Continue;
+            if Sym.Name = '' then Continue;
+            if Sym.Bind = STB_LOCAL then Continue;
+            if Seen.TryGetValue(Sym.Name, Dummy) then Continue;
+            Seen.Add(Sym.Name, True);
+            if Self.IsSynthName(Sym.Name) then Continue;
+            if LiveDefs.TryGetValue(Sym.Name, Dummy) then Continue;
+            if Sym.Bind = STB_WEAK then Continue;
+
+            PE := TPltEntry.Create();
+            PE.Name := Sym.Name;
+            PE.DynSymIdx := 0;
+            PE.GotOffset := 0;
+            PE.PltOffset := 0;
+            FPltEntries.Add(PE);
+          end;
+        end;
+      finally
+        LiveDefs.Free();
+      end;
+      Exit;
+    end;
+
     for Oi := 0 to FObjects.Count - 1 do
     begin
       Obj := FObjects.Get(Oi);
@@ -1314,16 +1879,73 @@ end;
 
 function TLinker.CollectUnresolvedExternals(ADest: TStringList): Int;
 var
-  Oi, Si, Di, Dsi: Int;
+  Oi, Si, Di, Dsi, Ri: Int;
   Obj, DefObj: TElfObjectFile;
   Sym, DefSym: TRdSymbol;
-  Seen: TDictionary<string, Boolean>;
+  Rel: TRdReloc;
+  Seen, LiveDefs: TDictionary<string, Boolean>;
   Dummy: Boolean;
   Found: Boolean;
 begin
   Result := 0;
   Seen := TDictionary<string, Boolean>.Create();
   try
+    if GcSections then
+    begin
+      Self.EnsureMergedForGc('_start');
+      LiveDefs := TDictionary<string, Boolean>.Create();
+      try
+        for Di := 0 to FObjects.Count - 1 do
+        begin
+          DefObj := FObjects.Get(Di);
+          for Dsi := 0 to DefObj.Symbols.Count - 1 do
+          begin
+            DefSym := DefObj.Symbols.Get(Dsi);
+            if (DefSym.Name <> '') and (DefSym.Shndx <> SHN_UNDEF) and
+               (DefSym.Shndx <> SHN_COMMON) and (DefSym.Bind <> STB_LOCAL) then
+            begin
+              if (DefSym.Shndx = SHN_ABS) or
+                 ((DefSym.Shndx < DefObj.Sections.Count) and
+                  FLiveSec[FSecFirst.Get(Di) + DefSym.Shndx]) then
+              begin
+                if not LiveDefs.ContainsKey(DefSym.Name) then
+                  LiveDefs.Add(DefSym.Name, True);
+              end;
+            end;
+          end;
+        end;
+
+        for Oi := 0 to FObjects.Count - 1 do
+        begin
+          Obj := FObjects.Get(Oi);
+          for Ri := 0 to Obj.Relocs.Count - 1 do
+          begin
+            Rel := Obj.Relocs.Get(Ri);
+            if Rel.RelocType = R_X86_64_NONE then Continue;
+            if (Rel.TargetSection < 0) or
+               (Rel.TargetSection >= Obj.Sections.Count) then Continue;
+            if not FLiveSec[FSecFirst.Get(Oi) + Rel.TargetSection] then Continue;
+            Sym := Obj.Symbols.Get(Rel.SymIndex);
+            if Sym.Shndx <> SHN_UNDEF then Continue;
+            if Sym.Name = '' then Continue;
+            if Sym.Bind = STB_LOCAL then Continue;
+            if Sym.Bind = STB_WEAK then Continue;
+            if Seen.TryGetValue(Sym.Name, Dummy) then Continue;
+            Seen.Add(Sym.Name, True);
+            if Self.IsSynthName(Sym.Name) then Continue;
+            if not LiveDefs.TryGetValue(Sym.Name, Dummy) then
+            begin
+              ADest.Add(Sym.Name);
+              Result := Result + 1;
+            end;
+          end;
+        end;
+      finally
+        LiveDefs.Free();
+      end;
+      Exit;
+    end;
+
     for Oi := 0 to FObjects.Count - 1 do
     begin
       Obj := FObjects.Get(Oi);
@@ -1417,6 +2039,9 @@ begin
     for Ri := 0 to Obj.Relocs.Count - 1 do
     begin
       Rel := Obj.Relocs.Get(Ri);
+      if FGcDone and ((Rel.TargetSection < 0) or
+         (Rel.TargetSection >= Obj.Sections.Count) or
+         (not FLiveSec[FSecFirst.Get(Oi) + Rel.TargetSection])) then Continue;
       if (Rel.RelocType <> R_X86_64_GOTPCREL) and
          (Rel.RelocType <> R_X86_64_GOTPCRELX) and
          (Rel.RelocType <> R_X86_64_REX_GOTPCRELX) then Continue;
@@ -1445,11 +2070,16 @@ begin
     for Ri := 0 to Obj.Relocs.Count - 1 do
     begin
       Rel := Obj.Relocs.Get(Ri);
+      if FGcDone and ((Rel.TargetSection < 0) or
+         (Rel.TargetSection >= Obj.Sections.Count) or
+         (not FLiveSec[FSecFirst.Get(Oi) + Rel.TargetSection])) then Continue;
       if Rel.RelocType = R_X86_64_64 then
         Result := Result + 1;
     end;
   end;
   Result := Result + FGotSlots.Count;
+  if FCatchAllUnwOff >= 0 then
+    Result := Result + 1;
 end;
 
 { Build the dynamic linking tables: .dynsym, .dynstr, .hash, .plt,
@@ -1907,6 +2537,8 @@ begin
       if (Sym.Bind <> STB_GLOBAL) and (Sym.Bind <> STB_WEAK) then Continue;
       if Sym.Shndx = SHN_UNDEF then Continue;
       if (Sym.Shndx = SHN_ABS) or (Sym.Shndx = SHN_COMMON) then Continue;
+      if FGcDone and ((Sym.Shndx >= Obj.Sections.Count) or
+         (not FLiveSec[FSecFirst.Get(Oi) + Sym.Shndx])) then Continue;
       Result := True;
       Exit;
     end;
@@ -2034,9 +2666,9 @@ var
   Oi, Ri: Int;
   Obj: TElfObjectFile;
   Rel: TRdReloc;
-  M: TMergedSection;
+  M, UnwM, TextM: TMergedSection;
   P: TSectionPlacement;
-  PAddr: Int64;
+  PAddr, TextAddr: Int64;
   PFileOff: Int;
   S, Val: Int64;
   Ctx: string;
@@ -2053,7 +2685,7 @@ begin
     begin
       Rel := Obj.Relocs.Get(Ri);
       P := FMerger.PlacementOf(Oi, Rel.TargetSection);
-      if P = nil then Continue;
+      if (P = nil) or P.Folded then Continue;
       M := P.Merged;
       if Self.MergedAddr(M) < 0 then Continue;
 
@@ -2158,6 +2790,28 @@ begin
       else
         raise ELinker.Create(Ctx + ': unsupported relocation type '
           + IntToStr(Rel.RelocType));
+      end;
+    end;
+  end;
+
+  if FCatchAllUnwOff >= 0 then
+  begin
+    UnwM := FMerger.FindMerged('blaise_unwind');
+    TextM := FMerger.FindMerged('.text');
+    if (UnwM <> nil) and (TextM <> nil) then
+    begin
+      TextAddr := Self.MergedAddr(TextM);
+      if TextAddr >= 0 then
+      begin
+        LkPatch64(UnwM.Data, FCatchAllUnwOff + 8, TextAddr);
+        LkPatch64(UnwM.Data, FCatchAllUnwOff + 16, TextM.Size);
+        if FDynamic then
+        begin
+          RE := TRelaDynEntry.Create();
+          RE.VAddr := Self.MergedAddr(UnwM) + FCatchAllUnwOff + 8;
+          RE.Addend := TextAddr;
+          FRelaDyn.Add(RE);
+        end;
       end;
     end;
   end;
@@ -2514,16 +3168,24 @@ begin
   end;
 
   { ---- symbol table (for tooling; not loaded) ---- }
-  FirstGlobal := Self.BuildSymtab(SymTab, StrTab);
-  while (Length(Buf) and 7) <> 0 do Buf := Buf + Chr(0);
-  SymTabOff := Length(Buf);
-  Buf := Buf + SymTab;
-  StrTabOff := Length(Buf);
-  Buf := Buf + StrTab;
+  FirstGlobal := 0;
+  SymTabOff := 0;
+  StrTabOff := 0;
+  SymTab := '';
+  StrTab := '';
+  if not Strip then
+  begin
+    FirstGlobal := Self.BuildSymtab(SymTab, StrTab);
+    while (Length(Buf) and 7) <> 0 do Buf := Buf + Chr(0);
+    SymTabOff := Length(Buf);
+    Buf := Buf + SymTab;
+    StrTabOff := Length(Buf);
+    Buf := Buf + StrTab;
+  end;
 
   { ---- section header table (for tooling) ---- }
-  { .shstrtab: NULL, one name per laid-out section, .symtab, .strtab, then
-    .shstrtab. }
+  { .shstrtab: NULL, one name per laid-out section, optional .symtab/.strtab,
+    then .shstrtab. }
   ShStr := Chr(0);
   ShStrOff := TList<Int>.Create();
   try
@@ -2532,18 +3194,26 @@ begin
       ShStrOff.Add(Length(ShStr));
       ShStr := ShStr + FSecAddr.Get(I).Name + Chr(0);
     end;
-    SymNamePos := Length(ShStr);
-    ShStr := ShStr + '.symtab' + Chr(0);
-    StrNamePos := Length(ShStr);
-    ShStr := ShStr + '.strtab' + Chr(0);
+    SymNamePos := 0;
+    StrNamePos := 0;
+    if not Strip then
+    begin
+      SymNamePos := Length(ShStr);
+      ShStr := ShStr + '.symtab' + Chr(0);
+      StrNamePos := Length(ShStr);
+      ShStr := ShStr + '.strtab' + Chr(0);
+    end;
     NamePos := Length(ShStr);
     ShStr := ShStr + '.shstrtab' + Chr(0);
 
     ShTabOff := Length(Buf);
     Buf := Buf + ShStr;
 
-    { NULL + sections + .symtab + .strtab + .shstrtab }
-    SecCount := FSecAddr.Count + 4;
+    { NULL + sections + optional (.symtab + .strtab) + .shstrtab }
+    if Strip then
+      SecCount := FSecAddr.Count + 2
+    else
+      SecCount := FSecAddr.Count + 4;
     while (Length(Buf) and 7) <> 0 do Buf := Buf + Chr(0);
 
     { Patch e_shoff / e_shnum / e_shstrndx now that the table offset is
@@ -2574,9 +3244,10 @@ begin
       Buf := Buf + LkLE(0, 8);                  { sh_entsize }
     end;
 
-    Self.EmitSymtabHeaders(Buf, SymNamePos, StrNamePos, SymTabOff,
-      Length(SymTab), StrTabOff, Length(StrTab), FSecAddr.Count + 2,
-      FirstGlobal);
+    if not Strip then
+      Self.EmitSymtabHeaders(Buf, SymNamePos, StrNamePos, SymTabOff,
+        Length(SymTab), StrTabOff, Length(StrTab), FSecAddr.Count + 2,
+        FirstGlobal);
 
     { .shstrtab section header. }
     Buf := Buf + LkLE(NamePos, 4);
@@ -3008,26 +3679,42 @@ begin
       ShStrOff.Add(Length(ShStr));
       ShStr := ShStr + LkName.Get(I) + Chr(0);
     end;
-    SymNamePos := Length(ShStr);
-    ShStr := ShStr + '.symtab' + Chr(0);
-    StrNamePos := Length(ShStr);
-    ShStr := ShStr + '.strtab' + Chr(0);
+    SymNamePos := 0;
+    StrNamePos := 0;
+    FirstGlobal := 0;
+    SymTabOff := 0;
+    StrTabOff := 0;
+    SymTab := '';
+    StrTab := '';
+    if not Strip then
+    begin
+      SymNamePos := Length(ShStr);
+      ShStr := ShStr + '.symtab' + Chr(0);
+      StrNamePos := Length(ShStr);
+      ShStr := ShStr + '.strtab' + Chr(0);
+    end;
     NamePos := Length(ShStr);
     ShStr := ShStr + '.shstrtab' + Chr(0);
 
-    { symbol table (for tooling; not loaded) }
-    FirstGlobal := Self.BuildSymtab(SymTab, StrTab);
-    while (Length(Buf) and 7) <> 0 do Buf := Buf + Chr(0);
-    SymTabOff := Length(Buf);
-    Buf := Buf + SymTab;
-    StrTabOff := Length(Buf);
-    Buf := Buf + StrTab;
+    if not Strip then
+    begin
+      { symbol table (for tooling; not loaded) }
+      FirstGlobal := Self.BuildSymtab(SymTab, StrTab);
+      while (Length(Buf) and 7) <> 0 do Buf := Buf + Chr(0);
+      SymTabOff := Length(Buf);
+      Buf := Buf + SymTab;
+      StrTabOff := Length(Buf);
+      Buf := Buf + StrTab;
+    end;
 
     ShTabOff := Length(Buf);
     Buf := Buf + ShStr;
 
-    { NULL + merged + linker-made + .symtab + .strtab + .shstrtab }
-    SecCount := FSecAddr.Count + LkName.Count + 4;
+    { NULL + merged + linker-made + optional (.symtab + .strtab) + .shstrtab }
+    if Strip then
+      SecCount := FSecAddr.Count + LkName.Count + 2
+    else
+      SecCount := FSecAddr.Count + LkName.Count + 4;
     while (Length(Buf) and 7) <> 0 do Buf := Buf + Chr(0);
 
     LkCopyInto(Buf, 40, LkLE(Length(Buf), 8));
@@ -3071,9 +3758,10 @@ begin
       Buf := Buf + LkLE(LkEnt.Get(I), 8);
     end;
 
-    Self.EmitSymtabHeaders(Buf, SymNamePos, StrNamePos, SymTabOff,
-      Length(SymTab), StrTabOff, Length(StrTab),
-      FSecAddr.Count + LkName.Count + 2, FirstGlobal);
+    if not Strip then
+      Self.EmitSymtabHeaders(Buf, SymNamePos, StrNamePos, SymTabOff,
+        Length(SymTab), StrTabOff, Length(StrTab),
+        FSecAddr.Count + LkName.Count + 2, FirstGlobal);
 
     Buf := Buf + LkLE(NamePos, 4);
     Buf := Buf + LkLE(SHT_STRTAB, 4);
@@ -3107,6 +3795,7 @@ var
   RE: TRelaDynEntry;
   I: Int;
 begin
+  Self.EnsureMergedForGc(AEntryName);
   if FDynamic then
   begin
     { Phase C dynamic pipeline:

@@ -29,7 +29,7 @@ uses
   SysUtils, Classes, contnrs, Generics.Collections, uAST, uSymbolTable, uStrCompat,
   blaise.codegen, blaise.codegen.arcshapes, uDebugFacts, strutils,
   blaise.codegen.native.backend, blaise.codegen.target, uUnwindFacts,
-  blaise.codegen.native.x86_64.abi;
+  blaise.codegen.native.x86_64.abi, blaise.codegen.native.x86_64.opt;
 
 const
   { Per-argument hoist kinds recorded by EmitArgHoist, parallel to the
@@ -101,6 +101,15 @@ type
       the push is PENDED (so AlignFreshBytes and the callq wrap pad see the
       true depth) and rolled back on fusion. }
     FPendingPush: string;
+    { One-line jump-to-next-label peephole: a `jmp .Lxxx` is held back so if
+      the immediately following emitted line is `.Lxxx:` the redundant jump is
+      dropped.  Any other line flushes the jump first. }
+    FPendingJmp: string;
+    FLastMovSrc: string;
+    FLastMovDst: string;
+    { Current text subsection directive (e.g. '.section .text.foo,"ax",@progbits')
+      so inline .rodata constant switches restore the enclosing function's section. }
+    FCurTextSection: string;
     { exception unwind facts for this object (nil under --no-unwind-tables) }
     FUnw: TUnwindFacts;
     FUnwDone: Boolean;
@@ -136,8 +145,8 @@ type
     { Promotion register pool: vars are assigned to the first AVAILABLE
       registers (available = absent from the pass-1 text) in this order.
       %r13 is deliberately NOT in the pool — it is the cross-call pin. }
-    FPromoVars: array[0..3] of string;   { var per pool slot ('' unused) }
-    FPromoAvail: array[0..3] of Boolean; { pass-1 scan verdict per slot }
+    FPromoVars: array[0..4] of string;   { var per pool slot ('' unused) }
+    FPromoAvail: array[0..4] of Boolean; { pass-1 scan verdict per slot }
     FPromoFunc: string;    { symbol being emitted (promotion diagnostics) }
     { Bisection aid: BLAISE_PROMO_LIMIT=N promotes only the first N eligible
       functions (-1 = unlimited).  BLAISE_PROMO_LOG=1 prints each promoted
@@ -162,6 +171,7 @@ type
       to push/pop.  %r13 is callee-saved and untouched by the except
       machinery; the incumbent is saved beside the promo saves. }
     FPromoPinOk: Boolean;
+    FPinUsed: Boolean;
     FPinDepth: Int;
     { --- Phase-1 inlining (native port of the QBE inliner) -----------
       Small leaf functions (TMethodDecl.IsInlineCandidate, computed by
@@ -535,6 +545,10 @@ type
     { The static type of a program global, or nil if AName is not registered. }
     function GlobalType(const AName: string): TTypeDesc;
     { Emit the accumulated .data section (one slot per registered global). }
+    procedure EmitTextSection(const ASym: string);
+    procedure EmitDataSectionName(const ASym: string);
+    procedure EmitBssSectionName(const ASym: string);
+    procedure EmitRodataSectionName(const ASym: string);
     procedure EmitDataSection;
     { Release every ARC-managed program global at program exit (string, class,
       interface obj-slot, dyn-array, and record globals' managed fields), so a
@@ -1336,6 +1350,7 @@ type
       count, called by EmitStmt at leaf-statement boundaries AFTER the store. }
     function  DeferNativeClassRelease: Boolean;
     function  DeferNativeRelease(const AReleaseSym: string): Boolean;
+    function  EnsureJumboScratchSlot(const AName: string): string;
     procedure DeferOwnedDynArrayBase(ABase: TASTExpr);
     { [TOS] := the data pointer of the dynamic / open array ABase, %rax :=
       the index AIndex, evaluated left to right (ABase first) except that a
@@ -1668,6 +1683,10 @@ type
       %rdi holds an sret buffer pointer). }
     procedure EmitSelfDispatchVia(AMD: TMethodDecl;
       const AStaticSym, ASelfReg: string);
+    function CanDevirtualizeMethod(ARecvType: TTypeDesc; ARecvExpr: TASTExpr;
+      AMD: TMethodDecl): Boolean;
+    function CanDevirtualizeFae(FAE: TFieldAccessExpr;
+      AMD: TMethodDecl): Boolean;
     { Float-aware register load + overflow relocation for the >6-slot
       method-family layout.  The caller has stored every arg into a flat region
       whose slot I lives at offset (I+1)*8 (slot 0 is the receiver/Self) and has
@@ -1986,6 +2005,11 @@ begin
   FUnwHoist := TList<Int>.Create();
   FUnwPend := TList<Int>.Create();
   FLabelCount          := 0;
+  FCurTextSection      := '.text';
+  FPendingJmp          := '';
+  FLastMovSrc          := '';
+  FLastMovDst          := '';
+  FPinUsed             := False;
   FDataGlobals         := TOrderedDictionary<string, TTypeDesc>.Create();
   FGlobalOwners        := TDictionary<string, string>.Create();
   FModuleVarNames      := TStringList.Create();
@@ -2463,7 +2487,7 @@ begin
     if FGenStaticEmitted.IndexOf(N) >= 0 then Continue;
     FGenStaticEmitted.Add(N);
     T := TTypeDesc(FGenStatic.Objects[I]);
-    Self.Emit('.text');
+    Self.EmitTextSection(N + '_release');
     Self.Emit('.weak ' + N + '_release');
     Self.Emit(N + '_release:');
     Self.Emit(#9'pushq %rbp');
@@ -2494,7 +2518,7 @@ begin
         Off := Off + 1;
       end;
     end;
-    Self.Emit(#9'popq %rbp');
+    Self.Emit(#9'leave');
     Self.Emit(#9'ret');
     Self.Emit('.type ' + N + '_release, @function');
   end;
@@ -2804,7 +2828,7 @@ begin
   if ACall.Args.Count > 1 then
     Self.EmitInt64ArgToRax(TASTExpr(ACall.Args.Items[1]))
   else
-    Self.Emit(#9'xorq %rax, %rax');
+    Self.Emit(#9'xorl %eax, %eax');
   Self.Emit(#9'pushq %rax');                          { [A][I] }
   if ACall.Args.Count > 2 then
     Self.EmitInt64ArgToRax(TASTExpr(ACall.Args.Items[2]))
@@ -2888,7 +2912,7 @@ begin
     LRel := Self.NewLabel('dhr');
     LNext := Self.NewLabel('dhn');
     LDone := Self.NewLabel('dhd');
-    Self.Emit('.text');
+    Self.EmitTextSection(Sym);
     Self.Emit(Sym + ':');
     Self.Emit(#9'pushq %rbp');
     Self.Emit(#9'movq %rsp, %rbp');
@@ -2917,18 +2941,42 @@ begin
     Self.Emit(#9'popq %r13');
     Self.Emit(#9'popq %r12');
     Self.Emit(#9'popq %rbx');
-    Self.Emit(#9'popq %rbp');
+    Self.Emit(#9'leave');
     Self.Emit(#9'ret');
   end;
+end;
+
+procedure TX86_64Backend.EmitTextSection(const ASym: string);
+begin
+  Self.FlushPendingPush();
+  FCurTextSection := '.section .text.' + ASym + ',"ax",@progbits';
+  Self.Emit(FCurTextSection);
+end;
+
+procedure TX86_64Backend.EmitDataSectionName(const ASym: string);
+begin
+  Self.FlushPendingPush();
+  Self.Emit('.section .data.' + ASym + ',"aw",@progbits');
+end;
+
+procedure TX86_64Backend.EmitBssSectionName(const ASym: string);
+begin
+  Self.FlushPendingPush();
+  Self.Emit('.section .bss.' + ASym + ',"aw",@nobits');
+end;
+
+procedure TX86_64Backend.EmitRodataSectionName(const ASym: string);
+begin
+  Self.FlushPendingPush();
+  Self.Emit('.section .rodata.' + ASym + ',"a",@progbits');
 end;
 
 procedure TX86_64Backend.EmitDataSection;
 var
   I, Sz:    Int;
   Name:     string;
-  Directive: string;
   IsTls:    Boolean;
-  HasData, HasTbss: Boolean;
+  HasTbss:  Boolean;
   InitCD:   TConstDecl;
 begin
   Self.EmitDynElemHooks();
@@ -2941,23 +2989,15 @@ begin
     Self.EmitStrLitSection();
     Exit;
   end;
-  HasData := False;
   HasTbss := False;
   for I := 0 to FDataGlobals.Count - 1 do
   begin
     if Self.IsImportedGlobal(FDataGlobals.Keys[I]) then
       Continue;
     if Self.IsThreadVarGlobal(FDataGlobals.Keys[I]) then
-      HasTbss := True
-    else
-      HasData := True;
+      HasTbss := True;
   end;
-  if FProgExcFrameCount > 0 then HasData := True;
-  if FProgHasJumboSet then HasData := True;
-  if FProgScratch.Count > 0 then HasData := True;
-  { Two passes: first .data globals, then .tbss threadvars. }
-  if HasData then
-    Self.Emit('.data');
+  { Two passes: first .data.<sym>/.bss.<sym> globals, then .tdata/.tbss threadvars. }
   for I := 0 to FDataGlobals.Count - 1 do
   begin
     Name  := FDataGlobals.Keys[I];
@@ -2968,13 +3008,13 @@ begin
       were skipped above -- an initialised one goes in .tdata, below. }
     if FGlobalInits.TryGetValue(Name, InitCD) then
     begin
+      Self.EmitDataSectionName(Name);
       Self.EmitGlobalInitData(Name, Self.GlobalType(Name), InitCD);
       Continue;
     end;
+    Self.EmitBssSectionName(Name);
     { Method pointers (of-object) and 'reference to' closures: 16-byte
-      Code+Data fat values, zero-initialised.  (A reference global emitted
-      as a single .quad silently OVERLAPPED the next data symbol — its Env
-      half aliased the neighbour's first word.) }
+      Code+Data fat values, zero-initialised. }
     if (Self.GlobalType(Name) <> nil) and
        (Self.GlobalType(Name).Kind = tyProcedural) and
        (TProceduralTypeDesc(Self.GlobalType(Name)).IsMethodPtr or
@@ -2984,8 +3024,7 @@ begin
       if Copy(Name, 0, 2) <> '.L' then
         Self.Emit(Self.GlobalBindDir(Name) + Name);
       Self.Emit(Name + ':');
-      Self.Emit(#9'.quad 0');
-      Self.Emit(#9'.quad 0');
+      Self.Emit(#9'.skip 16');
       Continue;
     end;
     if (Self.GlobalType(Name) <> nil) and
@@ -2998,9 +3037,9 @@ begin
         Self.Emit(Self.GlobalBindDir(Name) + Name + '_itab');
       end;
       Self.Emit(Name + '_obj:');
-      Self.Emit(#9'.quad 0');
+      Self.Emit(#9'.skip 8');
       Self.Emit(Name + '_itab:');
-      Self.Emit(#9'.quad 0');
+      Self.Emit(#9'.skip 8');
       Continue;
     end;
     if (Self.GlobalType(Name) <> nil) and
@@ -3022,7 +3061,7 @@ begin
       if Copy(Name, 0, 2) <> '.L' then
         Self.Emit(Self.GlobalBindDir(Name) + Name);
       Self.Emit(Name + ':');
-      Self.Emit(#9'.double 0.0');
+      Self.Emit(#9'.skip 8');
       Continue;
     end;
     if (Self.GlobalType(Name) <> nil) and
@@ -3032,25 +3071,26 @@ begin
       if Copy(Name, 0, 2) <> '.L' then
         Self.Emit(Self.GlobalBindDir(Name) + Name);
       Self.Emit(Name + ':');
-      Self.Emit(#9'.float 0.0');
+      Self.Emit(#9'.skip 4');
       Continue;
     end;
     Sz := IntByteSize(Self.GlobalType(Name));
     case Sz of
-      1: begin Directive := #9'.byte 0'; Self.Emit('.balign 1'); end;
-      2: begin Directive := #9'.word 0'; Self.Emit('.balign 2'); end;
-      8: begin Directive := #9'.quad 0'; Self.Emit('.balign 8'); end;
+      1: Self.Emit('.balign 1');
+      2: Self.Emit('.balign 2');
+      8: Self.Emit('.balign 8');
     else
-      begin Directive := #9'.long 0'; Self.Emit('.balign 4'); end;
+      begin Sz := 4; Self.Emit('.balign 4'); end;
     end;
     if Copy(Name, 0, 2) <> '.L' then
       Self.Emit(Self.GlobalBindDir(Name) + Name);
     Self.Emit(Name + ':');
-    Self.Emit(Directive);
+    Self.Emit(#9'.skip ' + IntToStr(Sz));
   end;
   { static-array call result buffers of frameless bodies }
   for I := 0 to FProgScratch.Count - 1 do
   begin
+    Self.EmitBssSectionName(FProgScratch.Strings[I]);
     Self.Emit('.balign 16');
     Self.Emit(FProgScratch.Strings[I] + ':');
     Self.Emit(#9'.skip ' + IntToStr(FProgScratchSz.Items[I]));
@@ -3058,17 +3098,20 @@ begin
   { Exception frame slots for the program-main body. }
   for I := 0 to FProgExcFrameCount - 1 do
   begin
+    Self.EmitBssSectionName('_exc_frame_' + IntToStr(I));
     Self.Emit('.balign 16');
     Self.Emit('_exc_frame_' + IntToStr(I) + ':');
-    Self.Emit(#9'.skip 512');
+    Self.Emit(#9'.skip 96');
   end;
   { Jumbo-set scratch buffers for the program-main body (32 bytes each, the
     256-member maximum). }
   if FProgHasJumboSet then
   begin
+    Self.EmitBssSectionName('_jset_scratch_0');
     Self.Emit('.balign 8');
     Self.Emit('_jset_scratch_0:');
     Self.Emit(#9'.skip 32');
+    Self.EmitBssSectionName('_jset_scratch_1');
     Self.Emit('.balign 8');
     Self.Emit('_jset_scratch_1:');
     Self.Emit(#9'.skip 32');
@@ -3081,6 +3124,7 @@ begin
   begin
     for I := 0 to FProgPendRelSlots - 1 do
     begin
+      Self.EmitBssSectionName(Format('_pendrel_%d', [I]));
       Self.Emit('.balign 8');
       Self.Emit(Format('_pendrel_%d:', [I]));
       Self.Emit(#9'.skip 8');
@@ -3092,16 +3136,13 @@ begin
     image precedes its zerofill tail. }
   if HasTbss then
   begin
-    HasData := False;
+    Self.Emit('.section .tdata,"awT",@progbits');
     for I := 0 to FDataGlobals.Count - 1 do
     begin
       Name := FDataGlobals.Keys[I];
       if Self.IsImportedGlobal(Name) then Continue;
       if not Self.IsThreadVarGlobal(Name) then Continue;
       if not FGlobalInits.TryGetValue(Name, InitCD) then Continue;
-      if not HasData then
-        Self.Emit('.section .tdata,"awT",@progbits');
-      HasData := True;
       Self.EmitGlobalInitData(Name, Self.GlobalType(Name), InitCD);
     end;
     Self.Emit('.section .tbss,"awT",@nobits');
@@ -3144,7 +3185,7 @@ begin
   Lbl := AName;
   if Ty.Kind = tyInterface then
     Lbl := AName + '_obj';
-  Self.Emit('.text');
+  Self.EmitTextSection('_tvf_' + AName);
   Self.Emit('_tvf_' + AName + ':');
   Self.Emit(#9'pushq %rbp');
   Self.Emit(#9'movq %rsp, %rbp');
@@ -3206,7 +3247,7 @@ begin
   Self.Emit(#9'popq %rbp');
   Self.Emit(#9'ret');
   Self.Emit('.type _tvf_' + AName + ', @function');
-  Self.Emit('.data');
+  Self.EmitDataSectionName('_tvn_' + AName);
   Self.Emit('.balign 8');
   Self.Emit(Self.GlobalBindDir(AName) + '_tvn_' + AName);
   Self.Emit('_tvn_' + AName + ':');
@@ -3668,7 +3709,7 @@ begin
       for K := 0 to CD.ArrayElements.Count - 1 do
         if FStrLits.IndexOf(CD.ArrayElements[K]) < 0 then
           FStrLits.Add(CD.ArrayElements[K]);
-      Self.Emit('.data');
+      Self.EmitDataSectionName(Lbl);
       Self.Emit('.balign 8');
       Self.Emit('.globl ' + Lbl);
       Self.Emit(Lbl + ':');
@@ -3680,7 +3721,7 @@ begin
     end
     else
     begin
-      Self.Emit('.data');
+      Self.EmitDataSectionName(Lbl);
       Self.Emit('.balign 8');
       Self.Emit('.globl ' + Lbl);
       Self.Emit(Lbl + ':');
@@ -3727,7 +3768,7 @@ var
           BLbl := NativeMangle(BCD.ResolvedSetEmitName)
         else
           BLbl := BCD.Name;
-        Self.Emit('.data');
+        Self.EmitDataSectionName(BLbl);
         Self.Emit('.balign 8');
         Self.Emit(BLbl + ':');
         for E := 0 to BCD.ConstSetBytes.Count - 1 do
@@ -3740,7 +3781,7 @@ var
         BLbl := NativeMangle(BCD.ResolvedEmitName)
       else
         BLbl := BCD.Name;
-      Self.Emit('.data');
+      Self.EmitDataSectionName(BLbl);
       Self.Emit('.balign 8');
       Self.Emit(BLbl + ':');
       if SameText(BCD.ArrayElemType, 'string') then
@@ -3779,7 +3820,7 @@ begin
         Lbl := NativeMangle(CD.ResolvedSetEmitName)
       else
         Lbl := CD.Name;
-      Self.Emit('.data');
+      Self.EmitDataSectionName(Lbl);
       Self.Emit('.balign 8');
       { A unit's INTERFACE-section const (or a class/record const, APrefix <>
         '') is referenced from other separately-compiled .o files under
@@ -3808,7 +3849,7 @@ begin
       for J := 0 to CD.ArrayElements.Count - 1 do
         if FStrLits.IndexOf(CD.ArrayElements[J]) < 0 then
           FStrLits.Add(CD.ArrayElements[J]);
-      Self.Emit('.data');
+      Self.EmitDataSectionName(Lbl);
       Self.Emit('.balign 8');
       if (Copy(Lbl, 0, 2) <> '.L') and ((APrefix <> '') or CD.IsExportedConst) then
         Self.Emit('.globl ' + Lbl);
@@ -3821,7 +3862,7 @@ begin
     end
     else
     begin
-      Self.Emit('.data');
+      Self.EmitDataSectionName(Lbl);
       Self.Emit('.balign 8');
       if (Copy(Lbl, 0, 2) <> '.L') and ((APrefix <> '') or CD.IsExportedConst) then
         Self.Emit('.globl ' + Lbl);
@@ -3895,10 +3936,10 @@ var
   Len: Int;
 begin
   if FStrLits.Count = 0 then Exit;
-  Self.Emit('.section .rodata');
   for I := 0 to FStrLits.Count - 1 do
   begin
     Len := Length(FStrLits.Strings[I]);
+    Self.EmitRodataSectionName('__s' + IntToStr(I));
     Self.Emit('.balign 8');
     Self.Emit(Format('__s%d:', [I]));
     Self.EmitStrLitHeader(Len);
@@ -4152,6 +4193,7 @@ begin
     Exit;
   FClassNameEmitted.Add(Mangled, True);
   Len := Length(AText);
+  Self.EmitDataSectionName('__cn_' + Mangled);
   Self.Emit('.balign 8');
   Self.Emit('__cn_' + Mangled + ':');
   Self.EmitStrLitHeader(Len);
@@ -4176,6 +4218,7 @@ begin
       Inc(Count);
   if Count > 0 then
   begin
+    Self.EmitDataSectionName('attrs_' + ACSym);
     Self.Emit('.balign 8');
     Self.Emit('attrs_' + ACSym + ':');
     Self.Emit(Format(#9'.quad %d', [Count]));
@@ -4210,6 +4253,7 @@ begin
       if MD.IsPublished and (MD.AttrUses.Count > 0) then
         Self.EmitClassNameString(MD.Name, MD.Name);
     end;
+    Self.EmitDataSectionName('methattrs_' + ACSym);
     Self.Emit('.balign 8');
     Self.Emit('methattrs_' + ACSym + ':');
     Self.Emit(Format(#9'.quad %d', [Count]));
@@ -4616,7 +4660,7 @@ var
   Walk: TRecordTypeDesc;
   DestroyName: string;
 begin
-  Self.Emit('.text');
+  Self.EmitTextSection('_FieldCleanup_' + AMangledName);
   { AWeak: generic-instance cleanup fns are bare-named and may be carried
     by several objects in one link (BUG-004). }
   if AWeak then
@@ -4650,8 +4694,7 @@ begin
     Self.EmitRecordFieldReleases(ART, '%rbx');
   end;
   Self.Emit(#9'popq %rbx');
-  Self.Emit(#9'movq %rbp, %rsp');
-  Self.Emit(#9'popq %rbp');
+  Self.Emit(#9'leave');
   Self.Emit(#9'ret');
   Self.Emit('.type _FieldCleanup_' + AMangledName + ', @function');
 end;
@@ -4809,7 +4852,6 @@ begin
     the program object provides the single definition, so emitting them in each
     unit object would collide at link time. }
   EmitSys := (not FSystemDefsEmitted) and (not FSeparateCompile);
-  Self.Emit('.data');
   if EmitSys then
   begin
     Self.EmitClassNameString('TObject', 'TObject');
@@ -4871,6 +4913,7 @@ begin
               MethodParamSig(MD));
         end;
       end;
+      Self.EmitDataSectionName('methods_' + CSym);
       Self.Emit('.balign 8');
       { Bare (unmangled-unit) methods table is re-defined by every referencing
         object — mark it WEAK too (GH #174). }
@@ -4909,6 +4952,7 @@ begin
     System-class typeinfo is emitted once (EmitSys). }
   if EmitSys then
   begin
+    Self.EmitDataSectionName('typeinfo_TObject');
     Self.Emit('.balign 8');
     { Global so separately-compiled unit objects (incremental mode) can
       reference the single program-provided system typeinfo. }
@@ -4924,6 +4968,7 @@ begin
     Self.Emit(#9'.quad 0');          { attrs = nil }
     Self.Emit(#9'.quad 0');          { method attrs = nil }
 
+    Self.EmitDataSectionName('typeinfo_TCustomAttribute');
     Self.Emit('.balign 8');
     Self.Emit('.globl typeinfo_TCustomAttribute');
     Self.Emit('typeinfo_TCustomAttribute:');
@@ -4980,6 +5025,7 @@ begin
       nil when the class carries no attributes.  Mirrors the QBE backend. }
     Self.EmitAttrTables(CD, CSym, AttrsStr, MethAttrsStr);
 
+    Self.EmitDataSectionName('typeinfo_' + CSym);
     Self.Emit('.balign 8');
     if BareClass then
       Self.Emit('.weak typeinfo_' + CSym)
@@ -5013,6 +5059,7 @@ begin
       ImplStr := 'impllist_' + MName
     else
       ImplStr := '0';
+    Self.EmitDataSectionName('typeinfo_' + MName);
     Self.Emit('.balign 8');
     Self.Emit('.weak typeinfo_' + MName);
     Self.Emit('typeinfo_' + MName + ':');
@@ -5057,9 +5104,9 @@ begin
   end;
 
   { Vtables — must be in .data (pointers to other data symbols). }
-  Self.Emit('.data');
   if EmitSys then
   begin
+    Self.EmitDataSectionName('vtable_TObject');
     Self.Emit('.balign 8');
     Self.Emit('.globl vtable_TObject');
     Self.Emit('vtable_TObject:');
@@ -5068,6 +5115,7 @@ begin
     Self.Emit(#9'.quad TObject_ToString');
     Self.Emit(#9'.quad TObject_AfterConstruction');
 
+    Self.EmitDataSectionName('vtable_TCustomAttribute');
     Self.Emit('.balign 8');
     Self.Emit('.globl vtable_TCustomAttribute');
     Self.Emit('vtable_TCustomAttribute:');
@@ -5092,6 +5140,7 @@ begin
     if not RT.HasVTable() then Continue;
     CSym := Self.ClassSymNameForDecl(TD);
 
+    Self.EmitDataSectionName('vtable_' + CSym);
     Self.Emit('.balign 8');
     if BareClass then
       Self.Emit('.weak vtable_' + CSym)
@@ -5124,6 +5173,7 @@ begin
     RT := TRecordTypeDesc(GI.TypeDesc);
     if not RT.HasVTable() then Continue;
     MName := Self.ClassSymName(GI.TypeName);
+    Self.EmitDataSectionName('vtable_' + MName);
     Self.Emit('.balign 8');
     Self.Emit('.weak vtable_' + MName);
     Self.Emit('vtable_' + MName + ':');
@@ -5691,6 +5741,7 @@ begin
     TD := TTypeDecl(ATypeDecls.Items[I]);
     if not (TD.Def is TInterfaceTypeDef) then Continue;
     CSym := Self.ClassSymNameForDecl(TD);
+    Self.EmitDataSectionName('typeinfo_' + CSym);
     Self.Emit('.balign 8');
     { A bare (unmangled-unit) interface's own typeinfo is re-defined by every
       inlining object too — mark it WEAK (GH #174). }
@@ -5722,6 +5773,7 @@ begin
       backend). }
     if not ClaimGenericTypeEmit('intf:' + GII.InstName) then Continue;
     MName := NativeMangle(GII.InstName);
+    Self.EmitDataSectionName('typeinfo_' + MName);
     Self.Emit('.balign 8');
     Self.Emit('.weak typeinfo_' + MName);
     Self.Emit('typeinfo_' + MName + ':');
@@ -5774,6 +5826,7 @@ begin
       for J := 0 to EmitIntfs.Count - 1 do
       begin
         IntfDesc := TInterfaceTypeDesc(EmitIntfs.Items[J]);
+        Self.EmitDataSectionName('itab_' + CSym + '_' + Self.IntfTypeInfoSym(IntfDesc));
         Self.Emit('.balign 8');
         if BareClass then
           Self.Emit('.weak itab_' + CSym + '_' + Self.IntfTypeInfoSym(IntfDesc))
@@ -5796,6 +5849,7 @@ begin
 
       { One impllist per class: NULL-terminated (typeinfo, itab) pairs.
         Includes ancestor interfaces so _GetItab(obj, typeinfo_IBase) resolves. }
+      Self.EmitDataSectionName('impllist_' + CSym);
       Self.Emit('.balign 8');
       if BareClass then
         Self.Emit('.weak impllist_' + CSym)
@@ -5830,6 +5884,7 @@ begin
     begin
       IntfDesc := TInterfaceTypeDesc(EmitIntfs.Items[J]);
       CSym := Self.IntfTypeInfoSym(IntfDesc);
+      Self.EmitDataSectionName('itab_' + MName + '_' + CSym);
       Self.Emit('.balign 8');
       Self.Emit('.weak itab_' + MName + '_' + CSym);
       Self.Emit('itab_' + MName + '_' + CSym + ':');
@@ -5852,6 +5907,7 @@ begin
       end;
     end;
 
+    Self.EmitDataSectionName('impllist_' + MName);
     Self.Emit('.balign 8');
     Self.Emit('.weak impllist_' + MName);
     Self.Emit('impllist_' + MName + ':');
@@ -6668,7 +6724,7 @@ begin
   { Register-promoted var: the register IS the storage.  PromoRewrite in
     Emit maps width-suffixed instruction forms onto the sub-registers. }
   if FPromoActive then
-    for Off := 0 to 3 do
+    for Off := 0 to 4 do
       if (FPromoVars[Off] <> '') and (AName = FPromoVars[Off]) then
         Exit(PROMO_REGS[Off]);
   if (FFrame <> nil) and FFrame.TryGetValue(AName, Off) then
@@ -7359,10 +7415,9 @@ begin
       TryCount := TryCount + Self.CountTryStmts(TASTStmt(ADecl.Body.Stmts.Items[K]));
     for K := 0 to TryCount - 1 do
     begin
-      { Each frame is 512 bytes, 16-byte aligned.  We bump Offset by 512 and
-        store the negative offset as the slot base (the lowest address of the
-        block, matching alloc16 semantics). }
-      Inc(Offset, 512);
+      { Each x86_64 BlaiseExcFrame is 80 bytes (64B jmp_buf + 8B exc + 8B prev);
+        96 bytes preserves 16-byte stack alignment with 16 bytes headroom. }
+      Inc(Offset, 96);
       { Align to 16 bytes after the bump. }
       Offset := (Offset + 15) and (-16);
       FFrame.Add('_exc_frame_' + IntToStr(K), -Offset);
@@ -7382,48 +7437,19 @@ begin
   FTryR15Save := FFrame.ContainsKey('_exc_frame_0');
   if FTryR15Save then
     Self.AddSlot('_try_r15_save', nil, Offset);
-  { Jumbo-set scratch slots: a jumbo set literal, union, intersection, or
-    difference produces a new bitmap that must live somewhere addressable.
-    Such a value can appear deep inside any expression (e.g. 'X in [members]'
-    over a >64-member enum, which is common in the compiler's own token tests),
-    so rather than walk the whole body we reserve the two 32-byte scratch slots
-    in every function frame.  The cost is 64 bytes per frame; correctness and
-    self-host stability outweigh it.  HasJumbo is retained for future
-    refinement to a body-walk-gated reservation. }
-  HasJumbo := True;
-  if HasJumbo then
-  begin
-    Inc(Offset, 32);
-    Offset := (Offset + 7) and (-8);
-    FFrame.Add('_jset_scratch_0', -Offset);
-    FFrameTypes.Add('_jset_scratch_0', nil);
-    Inc(Offset, 32);
-    Offset := (Offset + 7) and (-8);
-    FFrame.Add('_jset_scratch_1', -Offset);
-    FFrameTypes.Add('_jset_scratch_1', nil);
-  end;
-  { Statement-scoped deferred-release slots (BUG-003 native half): one 8-byte
-    slot per PENDREL_SLOTS, holding a spilled owned-transient base pointer until
-    its enclosing leaf statement flushes the release.  Always reserved (cheap:
-    64 bytes) so any function's field-reads can defer without a pre-scan. }
-  for I := 0 to PENDREL_SLOTS - 1 do
-  begin
-    Inc(Offset, 8);
-    Offset := (Offset + 7) and (-8);
-    FFrame.Add(Format('_pendrel_%d', [I]), -Offset);
-    FFrameTypes.Add(Format('_pendrel_%d', [I]), nil);
-  end;
-  FPendRelSlots := PENDREL_SLOTS;
+  { Jumbo-set scratch slots and deferred-release (_pendrel_) slots are
+    reserved lazily on first use in the function body, keeping frames minimal
+    when neither feature is touched. }
+  FPendRelSlots := 0;
   FPendRelUsed := False;
   { Register promotion: slots to save/restore the callee-saved incumbents
-    of %r14/%r15 across this function (pass 2 only). }
+    across this function (pass 2 only; _promo_save_pin is reserved lazily
+    only when FPinUsed triggers). }
   if FPromoActive then
   begin
-    for K := 0 to 3 do
+    for K := 0 to 4 do
       if FPromoVars[K] <> '' then
         Self.AddSlot('_promo_save_' + IntToStr(K), nil, Offset);
-    if FPromoPinOk then
-      Self.AddSlot('_promo_save_pin', nil, Offset);
   end;
   { Inline scratch slots: the largest qualifying call site's need, found
     by an optimistic pre-scan (emission re-validates per site).  Each
@@ -8757,13 +8783,32 @@ begin
     Self.DeferNativeRelease('_DynArrayRelease');
 end;
 
+function TX86_64Backend.EnsureJumboScratchSlot(const AName: string): string;
+begin
+  if FFrame = nil then
+  begin
+    FProgHasJumboSet := True;
+    Result := Self.VarOperand(AName);
+    Exit;
+  end;
+  if not FFrame.ContainsKey(AName) then
+  begin
+    Inc(FFrameBottom, 32);
+    FFrameBottom := (FFrameBottom + 7) and (-8);
+    FFrame.Add(AName, -FFrameBottom);
+    FFrameTypes.Add(AName, nil);
+    FFrameSize := (FFrameBottom + 15) and (-16);
+  end;
+  Result := Self.VarOperand(AName);
+end;
+
 function TX86_64Backend.DeferNativeRelease(const AReleaseSym: string): Boolean;
 begin
   { as DeferNativeClassRelease, for any owned transient whose release is a
     one-argument RTL call on the pointer in %rax.  A full pool grows: a framed
     routine gets another _pendrel_N frame slot (the frame-reserve subq and the
     entry zeroing are written after the body), $main another .bss slot. }
-  if Self.IsLocal('_pendrel_0') then
+  if FFrame <> nil then
   begin
     if FPendingRelCount >= FPendRelSlots then
     begin
@@ -9095,7 +9140,7 @@ begin
   if ASingle then
   begin
     Self.Emit(Format(#9'movss .LF%s(%%rip), %%xmm0', [IntToStr(FLabelCount)]));
-    Self.Emit('.section .rodata');
+    Self.EmitRodataSectionName('.LF' + IntToStr(FLabelCount));
     Self.Emit('.balign 4');
     Self.Emit(Format('.LF%s:', [IntToStr(FLabelCount)]));
     Self.Emit(Format(#9'.float %s', [AText]));
@@ -9103,12 +9148,12 @@ begin
   else
   begin
     Self.Emit(Format(#9'movsd .LF%s(%%rip), %%xmm0', [IntToStr(FLabelCount)]));
-    Self.Emit('.section .rodata');
+    Self.EmitRodataSectionName('.LF' + IntToStr(FLabelCount));
     Self.Emit('.balign 8');
     Self.Emit(Format('.LF%s:', [IntToStr(FLabelCount)]));
     Self.Emit(Format(#9'.double %s', [AText]));
   end;
-  Self.Emit('.text');
+  Self.Emit(FCurTextSection);
   Inc(FLabelCount);
 end;
 
@@ -9136,25 +9181,22 @@ begin
     begin
       Self.Emit(Format(#9'movss .LF%s(%%rip), %%xmm0',
         [IntToStr(FLabelCount)]));
-      { Defer the .rodata entry to the data section by registering a synthetic
-        global with a special FP-literal tag.  We emit it directly since our
-        data section is collected: just write it now in a .section .rodata block. }
-      Self.Emit('.section .rodata');
+      Self.EmitRodataSectionName('.LF' + IntToStr(FLabelCount));
       Self.Emit('.balign 4');
       Self.Emit(Format('.LF%s:', [IntToStr(FLabelCount)]));
       Self.Emit(Format(#9'.float %s', [FL.Value]));
-      Self.Emit('.text');
+      Self.Emit(FCurTextSection);
       Inc(FLabelCount);
     end
     else
     begin
       Self.Emit(Format(#9'movsd .LF%s(%%rip), %%xmm0',
         [IntToStr(FLabelCount)]));
-      Self.Emit('.section .rodata');
+      Self.EmitRodataSectionName('.LF' + IntToStr(FLabelCount));
       Self.Emit('.balign 8');
       Self.Emit(Format('.LF%s:', [IntToStr(FLabelCount)]));
       Self.Emit(Format(#9'.double %s', [FL.Value]));
-      Self.Emit('.text');
+      Self.Emit(FCurTextSection);
       Inc(FLabelCount);
     end;
     Exit;
@@ -9163,11 +9205,11 @@ begin
   if AExpr is TIntLiteral then
   begin
     Self.Emit(Format(#9'movsd .LF%s(%%rip), %%xmm0', [IntToStr(FLabelCount)]));
-    Self.Emit('.section .rodata');
+    Self.EmitRodataSectionName('.LF' + IntToStr(FLabelCount));
     Self.Emit('.balign 8');
     Self.Emit(Format('.LF%s:', [IntToStr(FLabelCount)]));
     Self.Emit(Format(#9'.double %d.0', [TIntLiteral(AExpr).Value]));
-    Self.Emit('.text');
+    Self.Emit(FCurTextSection);
     Inc(FLabelCount);
     Exit;
   end;
@@ -9757,7 +9799,7 @@ var
 begin
   if AExpr is TNilLiteral then
   begin
-    Self.Emit(#9'xorq %rax, %rax');
+    Self.Emit(#9'xorl %eax, %eax');
     Exit;
   end;
   if IsIndexCheck(AExpr) then
@@ -11383,7 +11425,7 @@ begin
         Self.Emit(#9'movq %rax, %r12');         { A addr }
         Self.EmitExprToEax(BE.Right);
         Self.Emit(#9'movq %rax, %r13');         { B addr }
-        Self.Emit(Format(#9'leaq %s, %%rdi', [Self.VarOperand('_jset_scratch_0')]));
+        Self.Emit(Format(#9'leaq %s, %%rdi', [Self.EnsureJumboScratchSlot('_jset_scratch_0')]));
         Self.Emit(#9'movq %r12, %rsi');
         Self.Emit(#9'movq %r13, %rdx');
         Self.Emit(Format(#9'movl $%d, %%ecx', [JumboSetNBytes(BE.Left.ResolvedType)]));
@@ -11392,7 +11434,7 @@ begin
           boMul: Self.Emit(#9'callq _SetInter');
           boSub: Self.Emit(#9'callq _SetDiff');
         end;
-        Self.Emit(Format(#9'leaq %s, %%rax', [Self.VarOperand('_jset_scratch_0')]));
+        Self.Emit(Format(#9'leaq %s, %%rax', [Self.EnsureJumboScratchSlot('_jset_scratch_0')]));
         Self.Emit(#9'popq %r13');
         Self.Emit(#9'popq %r12');
         Exit;
@@ -11486,6 +11528,7 @@ begin
           (typically a call): no stack round-trip, and the call site
           stays 16-byte aligned (no wrap pad).  Only the outermost
           bracket pins; nested brackets keep push/pop. }
+        FPinUsed := True;
         FPinDepth := FPinDepth + 1;
         Self.Emit(#9'movq %rax, %r13');
         Self.EmitExprToEax(BE.Right);
@@ -12386,7 +12429,8 @@ begin
     begin
       Self.EmitVarBaseToReg(FAE.RecordName, False, '%rdi');
     end;
-    if MD.VTableSlot >= 0 then
+    if (MD.VTableSlot >= 0) and
+       not Self.CanDevirtualizeFae(FAE, MD) then
     begin
       Self.Emit(#9'movq (%rdi), %rax');
       Self.Emit(Format(#9'movq %d(%%rax), %%rax', [(MD.VTableSlot + 1) * 8]));
@@ -12766,7 +12810,7 @@ begin
       assignment, which uses scratch_0, is not clobbered. }
     if IsJumboSet(AExpr.ResolvedType) then
     begin
-      Self.Emit(Format(#9'leaq %s, %%rdi', [Self.VarOperand('_jset_scratch_1')]));
+      Self.Emit(Format(#9'leaq %s, %%rdi', [Self.EnsureJumboScratchSlot('_jset_scratch_1')]));
       Self.Emit(#9'xorl %esi, %esi');
       Self.Emit(Format(#9'movl $%d, %%edx', [TSetTypeDesc(AExpr.ResolvedType).RawSize()]));
       Self.Emit(#9'callq memset');
@@ -12775,10 +12819,10 @@ begin
         SetElem := TASTExpr(TArrayLiteralExpr(AExpr).Elements.Items[SetI]);
         Self.EmitExprToEax(SetElem);
         Self.Emit(#9'movl %eax, %esi');     { ordinal }
-        Self.Emit(Format(#9'leaq %s, %%rdi', [Self.VarOperand('_jset_scratch_1')]));
+        Self.Emit(Format(#9'leaq %s, %%rdi', [Self.EnsureJumboScratchSlot('_jset_scratch_1')]));
         Self.Emit(#9'callq _SetInclude');
       end;
-      Self.Emit(Format(#9'leaq %s, %%rax', [Self.VarOperand('_jset_scratch_1')]));
+      Self.Emit(Format(#9'leaq %s, %%rax', [Self.EnsureJumboScratchSlot('_jset_scratch_1')]));
       Exit;
     end;
     { Compile-time members fold into an immediate mask; a RUNTIME member
@@ -13472,7 +13516,8 @@ begin
 
     Self.EmitPopMethodArgsToRegs(MD.Params, ACall.Args, 1);
     Self.Emit(#9'movq %r10, %rdi');
-    if MD.VTableSlot >= 0 then
+    if (MD.VTableSlot >= 0) and
+       not Self.CanDevirtualizeMethod(ACall.ResolvedClassType, ACall.ObjExpr, MD) then
     begin
       Self.Emit(#9'movq (%rdi), %rax');
       Self.Emit(Format(#9'movq %d(%%rax), %%rax', [(MD.VTableSlot + 1) * 8]));
@@ -13553,7 +13598,8 @@ begin
     Self.Emit(Format(#9'movq %%rax, 0(%%rsp)', []));
 
     CleanUp := Self.EmitMethodOverflowLoad(MD.Params, ACall.Args, AllocSz, 1);
-    if MD.VTableSlot >= 0 then
+    if (MD.VTableSlot >= 0) and
+       not Self.CanDevirtualizeMethod(ACall.ResolvedClassType, ACall.ObjExpr, MD) then
     begin
       Self.Emit(#9'movq (%rdi), %rax');
       Self.Emit(Format(#9'movq %d(%%rax), %%rax', [(MD.VTableSlot + 1) * 8]));
@@ -14855,6 +14901,35 @@ begin
     Self.Emit(#9'callq ' + AStaticSym);
 end;
 
+function TX86_64Backend.CanDevirtualizeMethod(ARecvType: TTypeDesc;
+  ARecvExpr: TASTExpr; AMD: TMethodDecl): Boolean;
+begin
+  Result := False;
+  if FOptLevel < 2 then Exit;
+  if (AMD = nil) or (AMD.VTableSlot < 0) or AMD.IsAbstract or
+     AMD.IsConstructor or (AMD.ResolvedEmitName = '') then
+    Exit;
+  if (ARecvExpr <> nil) and (ARecvExpr is TMethodCallExpr) and
+     TMethodCallExpr(ARecvExpr).IsConstructorCall then
+    Exit(True);
+  if (ARecvType <> nil) and (ARecvType is TRecordTypeDesc) and
+     (ARecvType.Kind = tyClass) and TRecordTypeDesc(ARecvType).IsClosedWorldLeaf then
+    Exit(True);
+end;
+
+function TX86_64Backend.CanDevirtualizeFae(FAE: TFieldAccessExpr;
+  AMD: TMethodDecl): Boolean;
+begin
+  if FAE = nil then Exit(False);
+  if FAE.Base <> nil then
+    Exit(Self.CanDevirtualizeMethod(FAE.Base.ResolvedType, FAE.Base, AMD));
+  if FAE.PropOwnerDesc <> nil then
+    Exit(Self.CanDevirtualizeMethod(FAE.PropOwnerDesc, nil, AMD));
+  if FAE.RecordName <> '' then
+    Exit(Self.CanDevirtualizeMethod(Self.LocalType(FAE.RecordName), nil, AMD));
+  Result := False;
+end;
+
 procedure TX86_64Backend.BuildArgSlotClasses(AParams, AArgs: TObjectList;
   AList: TList<Int>);
 var
@@ -15830,7 +15905,8 @@ begin
     CleanUp := Self.EmitMethodOverflowLoad(MD.Params, ACall.Args, AllocSz, 1);
   end;
 
-  if MD.VTableSlot >= 0 then
+  if (MD.VTableSlot >= 0) and
+     not Self.CanDevirtualizeMethod(ACall.ResolvedClassType, ACall.ObjExpr, MD) then
   begin
     if IsSretDiscard then
       Self.Emit(#9'movq (%rsi), %rax')
@@ -16223,6 +16299,7 @@ begin
       begin
         if FPromoActive and FPromoPinOk and (FPinDepth = 0) then
         begin
+          FPinUsed := True;
           FPinDepth := FPinDepth + 1;
           Self.Emit(#9'movq %rax, %r13');
           Self.EmitExprToEax(BE.Right);
@@ -16488,7 +16565,12 @@ var
   LBody, LNext, LLast, LEnd:   string;
   VarType:                     TTypeDesc;
   FForBoundMark:               Int;
+  SkipEntryGuard:              Boolean;
 begin
+  SkipEntryGuard := (AFor.StartExpr is TIntLiteral) and (AFor.EndExpr is TIntLiteral) and
+    (not TIntLiteral(AFor.StartExpr).IsUInt64) and (not TIntLiteral(AFor.EndExpr).IsUInt64) and
+    (((not AFor.IsDownTo) and (TIntLiteral(AFor.StartExpr).Value <= TIntLiteral(AFor.EndExpr).Value)) or
+     (AFor.IsDownTo and (TIntLiteral(AFor.StartExpr).Value >= TIntLiteral(AFor.EndExpr).Value)));
   if Self.IsLocal(AFor.VarName) then
     VarType := Self.LocalType(AFor.VarName)
   else
@@ -16552,22 +16634,25 @@ begin
     holds End + 1 as before -- what closures sharing the counter observe
     (the documented 3,3,3 trap); the exit is already decided, so a wrap
     there is harmless.  Break and an empty range leave it unstepped. }
-  Self.EmitCounterLoad(AFor, VarOp, VarType);
-  Self.EmitLoadVarToReg(EndSlot, VarType, '%rcx', '%ecx');
-  Self.Emit(#9'cmpq %rcx, %rax');
-  if AFor.IsDownTo then
+  if not SkipEntryGuard then
   begin
-    if IsUnsignedInt(VarType) then
-      Self.Emit(#9'jb ' + LEnd)
+    Self.EmitCounterLoad(AFor, VarOp, VarType);
+    Self.EmitLoadVarToReg(EndSlot, VarType, '%rcx', '%ecx');
+    Self.Emit(#9'cmpq %rcx, %rax');
+    if AFor.IsDownTo then
+    begin
+      if IsUnsignedInt(VarType) then
+        Self.Emit(#9'jb ' + LEnd)
+      else
+        Self.Emit(#9'jl ' + LEnd);
+    end
     else
-      Self.Emit(#9'jl ' + LEnd);
-  end
-  else
-  begin
-    if IsUnsignedInt(VarType) then
-      Self.Emit(#9'ja ' + LEnd)
-    else
-      Self.Emit(#9'jg ' + LEnd);
+    begin
+      if IsUnsignedInt(VarType) then
+        Self.Emit(#9'ja ' + LEnd)
+      else
+        Self.Emit(#9'jg ' + LEnd);
+    end;
   end;
 
   Self.Emit(LBody + ':');
@@ -17749,7 +17834,7 @@ begin
     Exit;
   end;
   if FFrame.ContainsKey(AName) then Exit;
-  Inc(FFrameBottom, 512);
+  Inc(FFrameBottom, 96);
   FFrameBottom := (FFrameBottom + 15) and (-16);
   FFrame.Add(AName, -FFrameBottom);
   FFrameTypes.Add(AName, nil);
@@ -17788,12 +17873,144 @@ begin
   FFinallyStack.Delete(FFinallyStack.Count - 1);
 end;
 
+function IsPureScalarType(AType: TTypeDesc): Boolean;
+begin
+  Result := (AType <> nil) and
+    (AType.Kind in [tyInteger, tyUInt32, tyInt64, tyUInt64, tyBoolean, tyByte,
+                    tyEnum, tyWord, tySmallInt, tyInt8, tyDouble, tySingle,
+                    tyPointer, tyPChar]);
+end;
+
+function ExprCannotThrow(E: TASTExpr): Boolean;
+var
+  B: TBinaryExpr;
+  Id: TIdentExpr;
+begin
+  if E = nil then Exit(True);
+  if (E is TIntLiteral) or (E is TFloatLiteral) or
+     (E is TNilLiteral) or (E is TStringLiteral) then
+    Exit(True);
+  if E is TIdentExpr then
+  begin
+    Id := TIdentExpr(E);
+    Exit((Id.LoweredExpr = nil) and (not Id.IsImplicitSelf) and
+         (not Id.IsImplicitSelfMethod) and (Id.ParamMode <> pmVar) and
+         IsPureScalarType(Id.ResolvedType));
+  end;
+  if E is TNotExpr then
+    Exit(ExprCannotThrow(TNotExpr(E).Expr));
+  if E is TNegExpr then
+    Exit((TNegExpr(E).LoweredCall = nil) and ExprCannotThrow(TNegExpr(E).Expr));
+  if E is TBinaryExpr then
+  begin
+    B := TBinaryExpr(E);
+    if (B.LoweredCall <> nil) or (B.Op in [boSlash, boDiv, boMod, boIn]) then
+      Exit(False);
+    if not IsPureScalarType(B.ResolvedType) then Exit(False);
+    Exit(ExprCannotThrow(B.Left) and ExprCannotThrow(B.Right));
+  end;
+  Result := False;
+end;
+
+function StmtCannotThrow(S: TASTStmt): Boolean;
+var
+  A: TAssignment;
+  C: TCompoundStmt;
+  Ifs: TIfStmt;
+  Fs: TForStmt;
+  Ws: TWhileStmt;
+  Rs: TRepeatStmt;
+  Cs: TCaseStmt;
+  Br: TCaseBranch;
+  I, J: Int;
+begin
+  if S = nil then Exit(True);
+  if S is TCompoundStmt then
+  begin
+    C := TCompoundStmt(S);
+    if C.Stmts = nil then Exit(True);
+    for I := 0 to C.Stmts.Count - 1 do
+      if not StmtCannotThrow(TASTStmt(C.Stmts.Items[I])) then Exit(False);
+    Exit(True);
+  end;
+  if S is TAssignment then
+  begin
+    A := TAssignment(S);
+    if (A.SetterCall <> nil) or A.IsVarParam or (A.ImplicitSelfField <> nil) then
+      Exit(False);
+    if not IsPureScalarType(A.ResolvedLhsType) then Exit(False);
+    Exit(ExprCannotThrow(A.Expr));
+  end;
+  if S is TIfStmt then
+  begin
+    Ifs := TIfStmt(S);
+    if not ExprCannotThrow(Ifs.Condition) then Exit(False);
+    if not StmtCannotThrow(Ifs.ThenStmt) then Exit(False);
+    if (Ifs.ElseStmt <> nil) and (not StmtCannotThrow(Ifs.ElseStmt)) then Exit(False);
+    Exit(True);
+  end;
+  if S is TForStmt then
+  begin
+    Fs := TForStmt(S);
+    if (Fs.VarType <> nil) and (not IsPureScalarType(Fs.VarType)) then Exit(False);
+    if (not ExprCannotThrow(Fs.StartExpr)) or (not ExprCannotThrow(Fs.EndExpr)) then Exit(False);
+    Exit(StmtCannotThrow(Fs.Body));
+  end;
+  if S is TWhileStmt then
+  begin
+    Ws := TWhileStmt(S);
+    if not ExprCannotThrow(Ws.Condition) then Exit(False);
+    Exit(StmtCannotThrow(Ws.Body));
+  end;
+  if S is TRepeatStmt then
+  begin
+    Rs := TRepeatStmt(S);
+    if not ExprCannotThrow(Rs.Condition) then Exit(False);
+    Exit(StmtCannotThrow(Rs.Body));
+  end;
+  if S is TCaseStmt then
+  begin
+    Cs := TCaseStmt(S);
+    if Cs.IsStringCase or (not ExprCannotThrow(Cs.Selector)) then Exit(False);
+    for I := 0 to Cs.Branches.Count - 1 do
+    begin
+      Br := TCaseBranch(Cs.Branches.Items[I]);
+      for J := 0 to Br.Values.Count - 1 do
+        if not ExprCannotThrow(TASTExpr(Br.Values.Items[J])) then Exit(False);
+      if not StmtCannotThrow(Br.Stmt) then Exit(False);
+    end;
+    if (Cs.ElseStmt <> nil) and (not StmtCannotThrow(Cs.ElseStmt)) then Exit(False);
+    Exit(True);
+  end;
+  Result := False;
+end;
+
+function TryBodyCannotThrow(AStmts: TObjectList): Boolean;
+var
+  I: Int;
+begin
+  if AStmts = nil then Exit(True);
+  for I := 0 to AStmts.Count - 1 do
+    if not StmtCannotThrow(TASTStmt(AStmts.Items[I])) then Exit(False);
+  Result := True;
+end;
+
 procedure TX86_64Backend.EmitTryFinallyStmt(AStmt: TTryFinallyStmt);
 var
   LblTry:    string;
   LblFinExc: string;
   LblEnd:    string;
 begin
+  { If the try body cannot throw, deref, divide, call, or exit non-locally,
+    elide setjmp / _PushExcFrame / _PopExcFrame completely under -O2+. }
+  if (FOptLevel >= 2) and (AStmt.TryBody <> nil) and
+     TryBodyCannotThrow(AStmt.TryBody.Stmts) then
+  begin
+    Self.EmitStmtList(AStmt.TryBody.Stmts);
+    if AStmt.FinallyBody <> nil then
+      Self.EmitStmtList(AStmt.FinallyBody.Stmts);
+    Exit;
+  end;
   { a temporary open across this try belongs to the statement around it,
     which a handler here lets carry on }
   if FUnw <> nil then FUnw.NoteTry();
@@ -17840,6 +18057,12 @@ var
   I:         Int;
   H:         TExceptHandlerClause;
 begin
+  if (FOptLevel >= 2) and (AStmt.TryBody <> nil) and
+     TryBodyCannotThrow(AStmt.TryBody.Stmts) then
+  begin
+    Self.EmitStmtList(AStmt.TryBody.Stmts);
+    Exit;
+  end;
   if FUnw <> nil then FUnw.NoteTry();
   LblTry    := Self.NewLabel('try_body');
   LblExcept := Self.NewLabel('except_handler');
@@ -19098,17 +19321,17 @@ begin
       end;
     end
     else if (InPlaceAppendTail(Asgn, FAppendReach) <> nil) and
-            not Self.IsCaptured(Asgn.Name) and Self.IsLocal(Asgn.Name) then
+            not Self.IsCaptured(Asgn.Name) then
     begin
-      { S := S + X on a local only its slot reaches: X first, then
-        _StringAppend(@S, X) grows S in place when it is the only
-        reference.  X's transient is disposed as a concatenation operand's
-        would be.  Slot 0 = X, 8 = pad. }
+      { S := S + X on a local or pure global whose only holder is its slot:
+        X first, then _StringAppend(@S, X) grows S in place when uniquely owned. }
       Tail := InPlaceAppendTail(Asgn, FAppendReach);
       Self.Emit(#9'subq $16, %rsp');
       Self.EmitExprToEax(Tail);
       Self.Emit(#9'movq %rax, (%rsp)');
       Self.Emit(#9'movq %rax, %rsi');
+      if not Self.IsLocal(Asgn.Name) then
+        Self.AddGlobal(Asgn.Name, Asgn.ResolvedLhsType);
       Self.EmitVarAddr(Asgn.Name, '%rdi');
       Self.Emit(#9'callq _StringAppend');
       if ArcBuiltinStrArgOwnsRef(Tail) then
@@ -22828,7 +23051,7 @@ begin
   if Count < 1 then
   begin
     { Empty [] — no storage; null data pointer, callee sees high = -1. }
-    Self.Emit(#9'xorq %rax, %rax');
+    Self.Emit(#9'xorl %eax, %eax');
     Exit(0);
   end;
   TotalSz := Count * 16;
@@ -23197,7 +23420,7 @@ begin
 end;
 
 const
-  PROMO_REGS: array[0..3] of string = ('%r14', '%r15', '%rbx', '%r12');
+  PROMO_REGS: array[0..4] of string = ('%rbx', '%r14', '%r15', '%r12', '%r13');
 
 { Width sub-register of a promotion-pool register: W is 'b'/'w'/'l'/'q'. }
 function PromoSubReg(const AReg64, W: string): string;
@@ -23283,9 +23506,27 @@ end;
 
 procedure TX86_64Backend.EmitTracked(const ALine: string);
 var
-  L, C, Rem: Int;
-  Reg: string;
+  L, C, Rem, Cp: Int;
+  Reg, MovRest, MovSrc, MovDst: string;
 begin
+  { --- adjacent jmp-to-next-label peephole -------------------------------
+    A pended `#9'jmp .Lxxx'` immediately followed by `.Lxxx:` is redundant
+    and dropped.  Any other line flushes the pending jump first. }
+  if FPendingJmp <> '' then
+  begin
+    if ALine = (FPendingJmp + ':') then
+    begin
+      FPendingJmp := '';
+      { fall through to emit the label itself }
+    end
+    else
+    begin
+      inherited Emit(#9'jmp ' + FPendingJmp);
+      FPendingJmp := '';
+      FLastMovSrc := '';
+      FLastMovDst := '';
+    end;
+  end;
   { --- adjacent push/pop peephole ------------------------------------
     A pended `pushq %reg` immediately followed by `popq %reg2` fuses into
     `movq %reg, %reg2` (nothing at all when reg = reg2).  Any other line
@@ -23299,7 +23540,11 @@ begin
         never emitted so it contributes nothing either. }
       FSPDepth := FSPDepth - 8;
       if Reg <> PlainPushedReg(FPendingPush) then
+      begin
         inherited Emit(#9'movq ' + PlainPushedReg(FPendingPush) + ', ' + Reg);
+        FLastMovSrc := PlainPushedReg(FPendingPush);
+        FLastMovDst := Reg;
+      end;
       FPendingPush := '';
       Exit;
     end;
@@ -23310,10 +23555,58 @@ begin
   begin
     { Hold the push back one line; track its depth NOW so AlignFreshBytes
       and the callq wrap pad observe the true stack depth. }
+    FLastMovSrc := '';
+    FLastMovDst := '';
     FPendingPush := ALine;
     FSPDepth := FSPDepth + 8;
     Exit;
   end;
+  if LineStartsWith(ALine, #9'jmp .L') and (Pos('*', ALine) < 0) and
+     (Pos('(', ALine) < 0) and (Pos(' ', Copy(ALine, 5, MaxInt)) < 0) then
+  begin
+    FLastMovSrc := '';
+    FLastMovDst := '';
+    FPendingJmp := Copy(ALine, 5, Length(ALine) - 5);
+    Exit;
+  end;
+  { --- 64-bit movq self-move & immediate store-reload peepholes ---------- }
+  if LineStartsWith(ALine, #9'movq ') then
+  begin
+    MovRest := StrCopyTail(ALine, 6);
+    Cp := Pos(', ', MovRest);
+    if Cp > 0 then
+    begin
+      MovSrc := StrCopyFrom(MovRest, 0, Cp);
+      MovDst := StrCopyTail(MovRest, Cp + 2);
+      { Self-move: movq %reg, %reg is always a true no-op on x86-64. }
+      if (MovSrc = MovDst) and (StrAt(MovSrc, 0) = 37) and
+         (Pos('(', MovSrc) < 0) then
+        Exit;
+      { Immediate store-reload: movq %r, slot/-N(%rbp)/%r2 followed immediately
+        by movq slot/%r2, %r (same values, flags untouched). }
+      if (FLastMovSrc <> '') and (MovSrc = FLastMovDst) and
+         (MovDst = FLastMovSrc) then
+      begin
+        FLastMovSrc := '';
+        FLastMovDst := '';
+        Exit;
+      end;
+      if (StrAt(MovSrc, 0) = 37) and (Pos('(', MovSrc) < 0) and
+         (MovSrc <> '%rsp') and (MovSrc <> '%rbp') and
+         (((StrAt(MovDst, 0) = 37) and (Pos('(', MovDst) < 0) and
+           (MovDst <> '%rsp') and (MovDst <> '%rbp')) or
+          ((StrAt(MovDst, 0) = 45) and (Pos('(%rbp)', MovDst) > 0) and
+           (Pos('(%rbp)', MovDst) + 6 = Length(MovDst)))) then
+      begin
+        FLastMovSrc := MovSrc;
+        FLastMovDst := MovDst;
+        inherited Emit(ALine);
+        Exit;
+      end;
+    end;
+  end;
+  FLastMovSrc := '';
+  FLastMovDst := '';
 
   L := Length(ALine);
   if (L > 1) and (StrAt(ALine, 0) = 9) then          { 9 = TAB: instruction }
@@ -23388,6 +23681,14 @@ procedure TX86_64Backend.FlushPendingPush;
 var
   P: string;
 begin
+  FLastMovSrc := '';
+  FLastMovDst := '';
+  if FPendingJmp <> '' then
+  begin
+    P := FPendingJmp;
+    FPendingJmp := '';
+    inherited Emit(#9'jmp ' + P);
+  end;
   if FPendingPush = '' then
     Exit;
   P := FPendingPush;
@@ -23649,7 +23950,8 @@ begin
     (inline params/Result are primitive-only); they carry no static type
     (widths come from each site's FInlineTypes at emission). }
   if not Self.PromoEligibleType(ATy) then
-    if not ((Length(AName) > 6) and (StrCopyFrom(AName, 0, 6) = '_inl_s')) then
+    if not (((Length(AName) > 6) and (StrCopyFrom(AName, 0, 6) = '_inl_s')) or
+            ((Length(AName) > 9) and (StrCopyFrom(AName, 0, 9) = '_for_end_'))) then
       Exit;
   if AName = 'Self' then Exit;                         { hardcoded paths }
   { Address-taken (@ / var-out arg) or captured by a nested proc: the
@@ -23686,7 +23988,7 @@ var
   CandCounts: TList<Int>;
   Best, BestIdx: Int;
 begin
-  for I := 0 to 3 do
+  for I := 0 to 4 do
     FPromoVars[I] := '';
   Result := False;
   { OPDF debug builds keep exact frame-slot locations for pdr. }
@@ -23720,14 +24022,24 @@ begin
         Self.ConsiderPromo(VD.Names.Strings[J], VD.ResolvedType, AMark,
           CandNames, CandCounts);
     end;
-    { Inline scratch slots: promoting the hot ones extends register
-      residency INTO inlined bodies. }
+    { Inline scratch slots and for-loop bound slots: promoting the hot ones
+      keeps loop bounds and inlined scalar temps in registers. }
     for I := 0 to FInlineSlotCount - 1 do
       Self.ConsiderPromo('_inl_s' + IntToStr(I), nil, AMark,
         CandNames, CandCounts);
+    if FFrame <> nil then
+    begin
+      I := 0;
+      while FFrame.ContainsKey('_for_end_' + IntToStr(I)) do
+      begin
+        Self.ConsiderPromo('_for_end_' + IntToStr(I), nil, AMark,
+          CandNames, CandCounts);
+        Inc(I);
+      end;
+    end;
     { Assign the highest-traffic candidates (stable on ties) to the
       AVAILABLE pool registers, best first. }
-    for J := 0 to 3 do
+    for J := 0 to 4 do
     begin
       if not FPromoAvail[J] then Continue;
       Best := 0;
@@ -23746,7 +24058,7 @@ begin
     CandCounts.Free();
     CandNames.Free();
   end;
-  for I := 0 to 3 do
+  for I := 0 to 4 do
     if FPromoVars[I] <> '' then
       Result := True;
 end;
@@ -23801,7 +24113,9 @@ begin
     Program-level callees have OwningUnit = '' and are only callable
     from the program itself. }
   if (Callee.OwningUnit <> '') and
-     not SameText(Callee.OwningUnit, FCurrentUnitName) then Exit;
+     not SameText(Callee.OwningUnit, FCurrentUnitName) and
+     not Callee.IsCrossUnitInlineSafe then Exit;
+  if (FOptLevel = 0) and Callee.IsCrossUnitInlineSafe then Exit;
   { Nested procs and closures receive HIDDEN capture/env arguments that
     are not in AArgs, and their bodies reference outer frames — never
     inline them (their captured idents would resolve as globals). }
@@ -23940,12 +24254,12 @@ var
     R: Int;
   begin
     Result := AOp;
-    for R := 0 to 3 do
+    for R := 0 to 4 do
       if (FPromoVars[R] <> '') and (AOp = PROMO_REGS[R]) then
         Exit(PromoSubReg(AOp, W));
     { An embedded (non-bare) occurrence — '(%r14)', '-8(%rbx)' — means a
       promoted register leaked into an addressing context. }
-    for R := 0 to 3 do
+    for R := 0 to 4 do
       if (FPromoVars[R] <> '') and (Pos(PROMO_REGS[R], AOp) >= 0) then
         raise ENativeCodeGenError.Create(
           'register promotion: unexpected operand form in ' + FPromoFunc +
@@ -23959,7 +24273,7 @@ begin
     %r15 carry vars) may legitimately appear in scratch windows and must
     pass through untouched. }
   I := -1;
-  for CommaP := 0 to 3 do
+  for CommaP := 0 to 4 do
     if (FPromoVars[CommaP] <> '') and (Pos(PROMO_REGS[CommaP], ALine) >= 0) then
       I := CommaP;
   if I < 0 then Exit;
@@ -24003,7 +24317,7 @@ begin
   { leaq of a register has no meaning — a promoted var's address must
     never be taken (the selection predicate guarantees this). }
   if M = 'leaq' then
-    for CommaP := 0 to 3 do
+    for CommaP := 0 to 4 do
       if Op1 = PROMO_REGS[CommaP] then
         raise ENativeCodeGenError.Create(
           'register promotion: address taken of promoted register in ' +
@@ -28099,6 +28413,88 @@ end;
   the body runs through the slots; a function returns its Result slot
   (64-bit-extended) in %rax/%eax.  M5 supports integer-family value
   parameters and integer-family/void return. }
+function StmtHasAsm(AStmt: TASTStmt): Boolean;
+var
+  I: Int;
+  Cmp: TCompoundStmt;
+  IfS: TIfStmt;
+  WhS: TWhileStmt;
+  ForS: TForStmt;
+  RepS: TRepeatStmt;
+  TFS: TTryFinallyStmt;
+  TES: TTryExceptStmt;
+  CaseS: TCaseStmt;
+begin
+  Result := False;
+  if AStmt = nil then Exit;
+  if AStmt is TAsmStmt then Exit(True);
+  if AStmt is TCompoundStmt then
+  begin
+    Cmp := TCompoundStmt(AStmt);
+    for I := 0 to Cmp.Stmts.Count - 1 do
+      if StmtHasAsm(TASTStmt(Cmp.Stmts.Items[I])) then Exit(True);
+  end
+  else if AStmt is TIfStmt then
+  begin
+    IfS := TIfStmt(AStmt);
+    Exit(StmtHasAsm(IfS.ThenStmt) or StmtHasAsm(IfS.ElseStmt));
+  end
+  else if AStmt is TWhileStmt then
+  begin
+    WhS := TWhileStmt(AStmt);
+    Exit(StmtHasAsm(WhS.Body));
+  end
+  else if AStmt is TForStmt then
+  begin
+    ForS := TForStmt(AStmt);
+    Exit(StmtHasAsm(ForS.Body));
+  end
+  else if AStmt is TRepeatStmt then
+  begin
+    RepS := TRepeatStmt(AStmt);
+    for I := 0 to RepS.Body.Stmts.Count - 1 do
+      if StmtHasAsm(TASTStmt(RepS.Body.Stmts.Items[I])) then Exit(True);
+  end
+  else if AStmt is TForInStmt then
+    Exit(StmtHasAsm(TForInStmt(AStmt).WalkBody()))
+  else if AStmt is TCaseStmt then
+  begin
+    CaseS := TCaseStmt(AStmt);
+    for I := 0 to CaseS.Branches.Count - 1 do
+      if StmtHasAsm(TCaseBranch(CaseS.Branches.Items[I]).Stmt) then Exit(True);
+    Exit(StmtHasAsm(CaseS.ElseStmt));
+  end
+  else if AStmt is TTryFinallyStmt then
+  begin
+    TFS := TTryFinallyStmt(AStmt);
+    for I := 0 to TFS.TryBody.Stmts.Count - 1 do
+      if StmtHasAsm(TASTStmt(TFS.TryBody.Stmts.Items[I])) then Exit(True);
+    for I := 0 to TFS.FinallyBody.Stmts.Count - 1 do
+      if StmtHasAsm(TASTStmt(TFS.FinallyBody.Stmts.Items[I])) then Exit(True);
+  end
+  else if AStmt is TTryExceptStmt then
+  begin
+    TES := TTryExceptStmt(AStmt);
+    for I := 0 to TES.TryBody.Stmts.Count - 1 do
+      if StmtHasAsm(TASTStmt(TES.TryBody.Stmts.Items[I])) then Exit(True);
+    for I := 0 to TES.Handlers.Count - 1 do
+      if StmtHasAsm(TExceptHandlerClause(TES.Handlers.Items[I]).Body) then Exit(True);
+    if TES.ElseBody <> nil then
+      for I := 0 to TES.ElseBody.Stmts.Count - 1 do
+        if StmtHasAsm(TASTStmt(TES.ElseBody.Stmts.Items[I])) then Exit(True);
+  end;
+end;
+
+function BlockHasAsmStmt(ABlock: TBlock): Boolean;
+var
+  I: Int;
+begin
+  Result := False;
+  if ABlock = nil then Exit;
+  for I := 0 to ABlock.Stmts.Count - 1 do
+    if StmtHasAsm(TASTStmt(ABlock.Stmts.Items[I])) then Exit(True);
+end;
+
 procedure TX86_64Backend.EmitFunctionDef(ADecl: TMethodDecl; AExported: Boolean);
 var
   I, J:        Int;
@@ -28109,6 +28505,8 @@ var
   NestedDecl:  TMethodDecl;
   SavedOuterDecl: TMethodDecl;
   AddrTaken:   TStringList;
+  OuterAsm, FuncBuf: TStringBuilder;
+  OptAsm:      string;
 begin
   { Generic templates (routine- or method-level type params) are never
     emitted — call sites emit monomorphised instances. }
@@ -28192,57 +28590,80 @@ begin
             TMethodDecl(ADecl.Body.ProcDecls.Items[I]).CapturedVars.Strings[J]);
   end;
 
-  Mark := Self.AsmMark();
-  UnwFirst := '';
-  if FUnw <> nil then
-  begin
-    UnwMark := FUnw.RoutineCount();
-    UnwFirst := FUnw.FirstStart;
-  end
-  else
-    UnwMark := 0;
-  FPromoActive := False;
-  for I := 0 to 3 do
-  begin
-    FPromoVars[I] := '';
-    FPromoAvail[I] := False;
-  end;
-  { a routine's handlers are its own: one emitted while an enclosing
-    routine's handler is open (a closure thunk) does not inherit it }
-  FHandlerVars.Add('<routine>');
-  Self.EmitFunctionCore(ADecl, AExported);
-  { Two-pass register promotion: each pool register whose absence from
-    the unpromoted text proves no scratch-window collision is available;
-    candidates are assigned best-traffic-first across available slots. }
-  for I := 0 to 3 do
-    FPromoAvail[I] := not Self.AsmContainsFrom(Mark, PROMO_REGS[I]);
-  if Self.SelectPromotions(ADecl, Mark) and
-     ((FPromoLimit < 0) or (FPromoCount < FPromoLimit)) and
-     ((FPromoOnly = '') or (FPromoOnly = FuncSymbolFromDecl(ADecl))) then
-  begin
-    FPromoCount := FPromoCount + 1;
-    { %r13 free too?  Then the binary-op bracket may pin its LHS there
-      across calls instead of pushq/popq. }
-    FPromoPinOk := not Self.AsmContainsFrom(Mark, '%r13');
-    FPinDepth := 0;
-    if FPromoLog then
-      WriteLn(StdErr, '[promo] ', FuncSymbolFromDecl(ADecl), ' [',
-        FPromoVars[0], '/', FPromoVars[1], '/', FPromoVars[2], '/',
-        FPromoVars[3], ']');
-    Self.AsmRollback(Mark);
+  Self.FlushPendingPush();
+  OuterAsm := FAsm;
+  FuncBuf := TStringBuilder.Create();
+  try
+    FAsm := FuncBuf;
+    Mark := Self.AsmMark();
+    UnwFirst := '';
     if FUnw <> nil then
     begin
-      FUnw.TruncateTo(UnwMark);
-      FUnw.FirstStart := UnwFirst;
-    end;
-    FPromoActive := True;
-    FPromoFunc := FuncSymbolFromDecl(ADecl);
-    Self.EmitFunctionCore(ADecl, AExported);
+      UnwMark := FUnw.RoutineCount();
+      UnwFirst := FUnw.FirstStart;
+    end
+    else
+      UnwMark := 0;
     FPromoActive := False;
-    FPromoPinOk := False;
-    FPromoFunc := '';
+    for I := 0 to 4 do
+    begin
+      FPromoVars[I] := '';
+      FPromoAvail[I] := False;
+    end;
+    { a routine's handlers are its own: one emitted while an enclosing
+      routine's handler is open (a closure thunk) does not inherit it }
+    FHandlerVars.Add('<routine>');
+    Self.EmitFunctionCore(ADecl, AExported);
+    { Two-pass register promotion: each pool register whose absence from
+      the unpromoted text proves no scratch-window collision is available;
+      candidates are assigned best-traffic-first across available slots. }
+    for I := 0 to 4 do
+      FPromoAvail[I] := (FOptLevel > 0) and (not Self.AsmContainsFrom(Mark, PROMO_REGS[I]));
+    if FOptLevel = 1 then
+      for I := 2 to 4 do
+        FPromoAvail[I] := False;
+    if (FOptLevel > 0) and Self.SelectPromotions(ADecl, Mark) and
+       ((FPromoLimit < 0) or (FPromoCount < FPromoLimit)) and
+       ((FPromoOnly = '') or (FPromoOnly = FuncSymbolFromDecl(ADecl))) then
+    begin
+      FPromoCount := FPromoCount + 1;
+      { %r13 still free (not taken by a 5th promoted local)? Then the
+        binary-op bracket may pin its LHS there across calls. }
+      FPromoPinOk := FPromoAvail[4] and (FPromoVars[4] = '');
+      FPinDepth := 0;
+      if FPromoLog then
+        WriteLn(StdErr, '[promo] ', FuncSymbolFromDecl(ADecl), ' [',
+          FPromoVars[0], '/', FPromoVars[1], '/', FPromoVars[2], '/',
+          FPromoVars[3], '/', FPromoVars[4], ']');
+      FPendingPush := '';
+      FPendingJmp := '';
+      FLastMovSrc := '';
+      FLastMovDst := '';
+      Self.AsmRollback(Mark);
+      if FUnw <> nil then
+      begin
+        FUnw.TruncateTo(UnwMark);
+        FUnw.FirstStart := UnwFirst;
+      end;
+      FPromoActive := True;
+      FPromoFunc := FuncSymbolFromDecl(ADecl);
+      Self.EmitFunctionCore(ADecl, AExported);
+      FPromoActive := False;
+      FPromoPinOk := False;
+      FPromoFunc := '';
+    end;
+    FAsm := OuterAsm;
+    if (FOptLevel > 0) and (FDbgFacts = nil) and (not ADecl.NoStackFrame) and
+       (not BlockHasAsmStmt(ADecl.Body)) then
+      OptAsm := OptimizeX86_64FunctionAsm(FuncBuf.ToString(), FOptLevel)
+    else
+      OptAsm := FuncBuf.ToString();
+    FAsm.Append(OptAsm);
+  finally
+    FAsm := OuterAsm;
+    FuncBuf.Free();
   end;
-  for I := 0 to 3 do
+  for I := 0 to 4 do
     FPromoVars[I] := '';
   { every capture list ends with its function: a name the PREVIOUS routine's
     closures shared through their env stayed "captured" into the next one
@@ -28783,14 +29204,15 @@ begin
   Self.BuildFrame(ADecl);
   Self.DbgMarkParams(ADecl);
 
-  Self.Emit('.text');
   if EntrySym <> '' then
   begin
+    Self.EmitTextSection(EntrySym);
     Self.EmitForeignEntry(ADecl, EntrySym, Sym, AExported);
     if AExported then
       Self.NoteCEntry(EntrySym);
-  end
-  else if AExported then
+  end;
+  Self.EmitTextSection(Sym);
+  if (EntrySym = '') and AExported then
   begin
     { Generic-instance bodies (instance methods, monomorphised generic
       functions/methods) are emitted WEAK: any number of objects in a link
@@ -28841,7 +29263,7 @@ begin
   begin
     UnwLbl := FUnw.NewLabel('s');
     Self.Emit(UnwLbl + ':');
-    FUnw.BeginRoutine(UnwLbl);
+    FUnw.BeginRoutine(UnwLbl, Sym);
   end;
   Self.Emit(#9'pushq %rbp');
   Self.Emit(#9'movq %rsp, %rbp');
@@ -28855,22 +29277,19 @@ begin
   FAsm := BodyBuf;
   Self.TvArmBegin(SavedArmNodes, SavedArmPos);
   try
+  FPinUsed := False;
   { Register promotion: save the callee-saved incumbents into their frame
-    slots, then explicitly load any STACK-passed promoted param (it has no
-    spill instruction — its home was the caller-pushed slot).  Register-
-    passed promoted params land in the promoted register via the normal
-    spill code below (VarOperand answers the register). }
+    slots, then explicitly load any STACK-passed promoted param.  %r13 pin
+    save is deferred lazily to after BodyBuf so it is only emitted if FPinUsed. }
   if FPromoActive then
   begin
-    for I := 0 to 3 do
+    for I := 0 to 4 do
       if FPromoVars[I] <> '' then
         Self.Emit(Format(#9'movq %s, %s',
           [PROMO_REGS[I], Self.VarOperand('_promo_save_' + IntToStr(I))]));
-    for I := 0 to 3 do
+    for I := 0 to 4 do
       if FPromoVars[I] <> '' then
         Self.PromoInitStackParam(FPromoVars[I], PROMO_REGS[I]);
-    if FPromoPinOk then
-      Self.Emit(Format(#9'movq %%r13, %s', [Self.VarOperand('_promo_save_pin')]));
   end;
   if FTryR15Save then
     Self.Emit(Format(#9'movq %%r15, %s', [Self.VarOperand('_try_r15_save')]));
@@ -29344,18 +29763,22 @@ begin
     before the frame teardown. }
   if FPromoActive then
   begin
-    for I := 0 to 3 do
+    for I := 0 to 4 do
       if FPromoVars[I] <> '' then
         Self.Emit(Format(#9'movq %s, %s',
           [Self.VarOperand('_promo_save_' + IntToStr(I)), PROMO_REGS[I]]));
-    if FPromoPinOk then
+    if FPromoPinOk and FPinUsed then
+    begin
+      Self.AddSlot('_promo_save_pin', nil, FFrameBottom);
+      FFrameSize := (FFrameBottom + 15) and (-16);
       Self.Emit(Format(#9'movq %s, %%r13', [Self.VarOperand('_promo_save_pin')]));
+    end;
   end;
   if FTryR15Save then
     Self.Emit(Format(#9'movq %s, %%r15', [Self.VarOperand('_try_r15_save')]));
-  Self.Emit(#9'movq %rbp, %rsp');
-    Self.Emit(#9'popq %rbp');
-    Self.Emit(#9'ret');
+  Self.Emit(#9'leave');
+  Self.Emit(#9'ret');
+  Self.FlushPendingPush();
     if FUnw <> nil then
     begin
       UnwLbl := FUnw.NewLabel('e');
@@ -29368,6 +29791,8 @@ begin
   end;
   if FFrameSize > 0 then
     Self.Emit(Format(#9'subq $%d, %%rsp', [FFrameSize]));
+  if FPinUsed then
+    Self.Emit(Format(#9'movq %%r13, %s', [Self.VarOperand('_promo_save_pin')]));
   { a frame that defers a release starts its _pendrel slots at nil: the
     flush is unconditional, the arming is not }
   if FPendRelUsed then
@@ -29487,11 +29912,7 @@ begin
   for I := 0 to AProg.Block.Stmts.Count - 1 do
     FProgExcFrameCount := FProgExcFrameCount +
       Self.CountTryStmts(TASTStmt(AProg.Block.Stmts.Items[I]));
-  { Jumbo-set scratch in main: main has no stack frame, so set literal / set-op
-    result buffers live in static .bss.  A jumbo set value can appear in any
-    expression in the program body (e.g. 'X in [members]' over a >64 enum), so
-    always reserve the two scratch buffers. }
-  FProgHasJumboSet := True;
+  FProgHasJumboSet := False;
   { Reset per-function state before emitting the program body. }
   FExcDepth     := 0;
   FExcFrameNext := 0;
@@ -29503,7 +29924,7 @@ begin
     blocklist only needs to be free of stale entries from the last function. }
   FConstArgUnsafe.Clear();
 
-  Self.Emit('.text');
+  Self.EmitTextSection('main');
   Self.Emit('.globl main');
   Self.DbgBeginFunc('main');
   Self.Emit('main:');
@@ -29515,26 +29936,14 @@ begin
   begin
     MainUnw := FUnw.NewLabel('s');
     Self.Emit(MainUnw + ':');
-    FUnw.BeginRoutine(MainUnw);
+    FUnw.BeginRoutine(MainUnw, 'main');
     FUnw.SetCoverage(MainUnw, MainUnw);
   end;
   { Prologue: establish a frame.  argc is in %edi, argv in %rsi per SysV. }
   Self.Emit(#9'pushq %rbp');
   Self.Emit(#9'movq %rsp, %rbp');
-  { _SetArgs(argc, argv): args already in %edi/%rsi — pass through.  Must
-    precede _BlaiseInit, which clobbers the SysV arg registers. }
+  { _SetArgs(argc, argv): args already in %edi/%rsi — pass through. }
   Self.Emit(#9'callq _SetArgs');
-  { RTL one-time setup the per-unit init dispatch below misses for archive
-    units (e.g. blaise_weak's WeakMutex — see _BlaiseInit). }
-  Self.Emit(#9'callq _BlaiseInit');
-  { hand the runtime the linked unwind tables, before any unit
-    initialisation can raise }
-  if FUnw <> nil then
-  begin
-    Self.Emit(#9'leaq __start_blaise_unwind(%rip), %rdi');
-    Self.Emit(#9'leaq __stop_blaise_unwind(%rip), %rsi');
-    Self.Emit(#9'callq _UnwindInit');
-  end;
   { Assign GPlatformLayout for the compile-time --target by calling the host
     layout unit's init BY NAME (rtl.platform.layout.<os>_init).  The layout unit
     is linked by the driver (BuildRTLUnitList) but not imported by posix, so it
@@ -29571,13 +29980,13 @@ begin
     <Unit>_fini, last initialised first: that unit's finalization section,
     then the release of its managed globals -- including
     implementation-section privates this translation unit cannot name. }
-  Self.Emit(#9'callq _ThreadVarsRelease');
+  Self.Emit(#9'callq _RunThreadVarsFiniHook');
   Self.EmitGlobalReleases();
   for I := FUnitFiniNames.Count - 1 downto 0 do
     Self.Emit(#9'callq ' + FUnitFiniNames.Strings[I] + '_fini');
   { the static vars of generic instances, after EVERY unit's fini: a unit
     finalized late may still read one (runtime.arc _StaticSlotsRelease) }
-  Self.Emit(#9'callq _StaticSlotsRelease');
+  Self.Emit(#9'callq _RunStaticSlotsFiniHook');
   Self.Emit(#9'movl $0, %eax');
   Self.Emit(#9'leave');
   Self.Emit(#9'ret');
@@ -29610,7 +30019,6 @@ begin
   Self.EmitUnwindBlock();
   { Interface data: typeinfo tokens, itabs, impllists.  Emitted after the class
     section so the class-name strings and method symbols it references exist. }
-  Self.Emit('.data');
   Self.EmitInterfaceDefs(AProg.Block.TypeDecls, OwnGI,
                          AProg.GenericIntfInstances, AProg.SymbolTable);
   OwnGI.Free();
@@ -29777,13 +30185,6 @@ begin
     if FSymTable <> nil then
       FSymTable.DefineOwningUnit := AUnit.Name;
     FUnitInitNames.Add(NativeMangle(AUnit.Name));
-    { A unit's initialization block is emitted frame-less, exactly like the
-      program-main body, so a jumbo-set literal or set-op inside it resolves
-      _jset_scratch_0/1 through the global path.  Reserve the .bss buffers in
-      THIS object too — without them the init code referenced scratch symbols
-      that only the program object defined, and the link failed with an
-      undefined reference to `_jset_scratch_1'. }
-    FProgHasJumboSet := True;
     Self.ClearFrame();
     FExitLabel := '';
     FExcDepth     := 0;
@@ -29792,7 +30193,7 @@ begin
     FFinallyStack.Free();
   FFinallyStack := TList<TCompoundStmt>.Create();
   FHeldLoops.Clear();
-    Self.Emit('.text');
+    Self.EmitTextSection(NativeMangle(AUnit.Name) + '_init');
     Self.Emit('.globl ' + NativeMangle(AUnit.Name) + '_init');
     Self.Emit(NativeMangle(AUnit.Name) + '_init:');
     Self.Emit(#9'pushq %rbp');
@@ -29828,7 +30229,6 @@ begin
     if FSymTable <> nil then
       FSymTable.DefineOwningUnit := AUnit.Name;
     FUnitFiniNames.Add(NativeMangle(AUnit.Name));
-    FProgHasJumboSet := True;
     Self.ClearFrame();
     FExitLabel := '';
     FExcDepth := 0;
@@ -29837,7 +30237,7 @@ begin
     FFinallyStack.Free();
     FFinallyStack := TList<TCompoundStmt>.Create();
     FHeldLoops.Clear();
-    Self.Emit('.text');
+    Self.EmitTextSection(NativeMangle(AUnit.Name) + '_fini');
     { An RTL (unmangled) unit's <Unit>_fini must be WEAK: the RTL Makefile
       builds each RTL object whole-program-per-unit, so a dependency RTL
       unit (e.g. rtl.platform, imported by both rtl.platform.posix and
@@ -29897,7 +30297,6 @@ begin
   Self.EmitEnvCleanupDefsForInstances(OwnGI,
                                       OwnGRI);
   { Interface data: typeinfo tokens, itabs, impllists. }
-  Self.Emit('.data');
   Self.EmitInterfaceDefs(AUnit.IntfBlock.TypeDecls, OwnGI,
                          AUnit.GenericIntfInstances, UnitSym);
   Self.EmitInterfaceDefs(AUnit.ImplBlock.TypeDecls, EmptyGen, EmptyGen, UnitSym);
@@ -29940,21 +30339,18 @@ end;
   Once per object; the section is .text again afterwards. }
 procedure TX86_64Backend.EmitUnwindBlock;
 var
-  Hi: string;
   I: Int;
+  Blocks: string;
 begin
   if (FUnw = nil) or FUnwDone then Exit;
   FUnwDone := True;
-  Hi := FUnw.NewLabel('hi');
-  { the label closes the object's text: switch back to it, since the last
-    thing emitted may have been data (an RTL unit's tail is) }
   if FUnw.HasText() then
   begin
-    Self.Emit('.text');
     { each aggregate's release hook (%rdi = its address): releases and
       zeroes every managed field or element }
     for I := 0 to FUnwAggTypes.Count - 1 do
     begin
+      Self.EmitTextSection(FUnwAggLbls.Strings[I]);
       Self.Emit(FUnwAggLbls.Strings[I] + ':');
       Self.Emit(#9'pushq %rbp');
       Self.Emit(#9'movq %rsp, %rbp');
@@ -29969,11 +30365,18 @@ begin
       Self.Emit(#9'popq %rbp');
       Self.Emit(#9'ret');
     end;
-    Self.Emit(Hi + ':');
   end;
-  FAsm.Append(FUnw.BlockText(#9'.section blaise_unwind,"aw",@progbits',
-    #9'.balign 8', '.long', Hi));
-  Self.Emit('.text');
+  Blocks := FUnw.PerRoutineBlocksText(#9'.balign 8', '.long');
+  if Blocks <> '' then
+  begin
+    Self.FlushPendingPush();
+    FAsm.Append(Blocks);
+  end;
+  if (Blocks <> '') or (FUnwAggTypes.Count > 0) then
+  begin
+    FCurTextSection := '.text';
+    Self.Emit('.text');
+  end;
 end;
 
 procedure TX86_64Backend.FinalizeEmit;

@@ -242,9 +242,10 @@ begin
         if Trim(S) = '.text' then Phase := 0;
         Continue;
       end;
-      if (Trim(S) = '.text') and (I + 1 < L.Count) and
+      if ((Trim(S) = '.text') and (I + 1 < L.Count) and
          ((Pos('unw_agg', L.Strings[I + 1]) >= 0) or
-          (Pos('unw_hi', L.Strings[I + 1]) >= 0)) then
+          (Pos('unw_hi', L.Strings[I + 1]) >= 0))) or
+         (Pos('.section .text.', S) = 0) and (Pos('unw_agg', S) >= 0) then
       begin
         Phase := 1;
         Continue;

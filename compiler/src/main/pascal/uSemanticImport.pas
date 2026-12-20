@@ -4,6 +4,7 @@
   SPDX-License-Identifier: Apache-2.0 WITH Swift-exception
   Licensed under the Apache License v2.0 with Runtime Library Exception.
   See LICENSE file in the project root for full license terms.
+  Modified 2026: Restore ExternalLib and CallingConv on imported routines.
 }
 
 { uSemanticImport — registers a previously-exported TUnitInterface into
@@ -427,6 +428,7 @@ begin
   if ASig.ResolvedEmitName = '' then Exit;
   ImplName := '$' + ASig.ResolvedEmitName;
   ART.SetVTableSlotAt(ASig.VTableSlot, ASig.Name, ImplName);
+  ART.VTableEntryAt(ASig.VTableSlot).IsAbstract := ASig.IsAbstract;
 end;
 
 { Register the shared globals for a `static var` (class variable) imported
@@ -1594,6 +1596,8 @@ begin
   Result.IsExternal   := ASig.IsExternal;
   Result.IsVarArgs    := ASig.IsVarArgs;
   Result.ExternalName := ASig.ExternalName;
+  Result.ExternalLib  := ASig.ExternalLib;
+  Result.CallingConv  := ASig.CallingConv;
   { Propagate the vtable-dispatch facts.  Without these, a call to a virtual
     method resolved from a cached .bif keeps VTableSlot = -1 (the TMethodDecl
     default) and codegen emits a DIRECT call to the base/abstract symbol
@@ -1603,6 +1607,7 @@ begin
   Result.VTableSlot := ASig.VTableSlot;
   Result.IsVirtual  := ASig.IsVirtual;
   Result.IsOverride := ASig.IsOverride;
+  Result.IsAbstract := ASig.IsAbstract;
   { Carry static-ness so the semantic pass's TypeName.StaticMethod() resolution
     (which checks MDecl.IsStatic) succeeds for a method imported from a .bif. }
   Result.IsStatic   := ASig.IsStatic;
@@ -1658,6 +1663,216 @@ begin
   end;
 end;
 
+function BindImportedInlineExpr(AExpr: TASTExpr; ADecl: TMethodDecl;
+  ATable: TSymbolTable): Boolean;
+var
+  IE: TIdentExpr;
+  Bin: TBinaryExpr;
+  Par: TMethodParam;
+  I: Int;
+  LK, RK: TTypeKind;
+begin
+  Result := False;
+  if AExpr = nil then Exit(True);
+  if AExpr is TIntLiteral then
+  begin
+    if TIntLiteral(AExpr).IsUInt64 then
+      AExpr.ResolvedType := ATable.TypeUInt64
+    else
+      AExpr.ResolvedType := ATable.TypeInt64;
+    Exit(True);
+  end;
+  if AExpr is TFloatLiteral then
+  begin
+    AExpr.ResolvedType := ATable.TypeDouble;
+    Exit(True);
+  end;
+  if AExpr is TIdentExpr then
+  begin
+    IE := TIdentExpr(AExpr);
+    if SameText(IE.Name, 'True') then
+    begin
+      IE.IsConstant := True;
+      IE.ConstValue := 1;
+      IE.IsGlobal := False;
+      IE.ResolvedType := ATable.TypeBoolean;
+      Exit(True);
+    end;
+    if SameText(IE.Name, 'False') then
+    begin
+      IE.IsConstant := True;
+      IE.ConstValue := 0;
+      IE.IsGlobal := False;
+      IE.ResolvedType := ATable.TypeBoolean;
+      Exit(True);
+    end;
+    if SameText(IE.Name, 'Result') and (ADecl.ResolvedReturnType <> nil) then
+    begin
+      IE.IsConstant := False;
+      IE.IsGlobal := False;
+      IE.ParamMode := pmNone;
+      IE.ResolvedType := ADecl.ResolvedReturnType;
+      Exit(True);
+    end;
+    for I := 0 to ADecl.Params.Count - 1 do
+    begin
+      Par := TMethodParam(ADecl.Params.Items[I]);
+      if SameText(Par.ParamName, IE.Name) and (Par.ResolvedType <> nil) then
+      begin
+        IE.IsConstant := False;
+        IE.IsGlobal := False;
+        IE.ParamMode := pmNone;
+        IE.ResolvedType := Par.ResolvedType;
+        Exit(True);
+      end;
+    end;
+    Exit(False);
+  end;
+  if AExpr is TNotExpr then
+  begin
+    if not BindImportedInlineExpr(TNotExpr(AExpr).Expr, ADecl, ATable) then Exit(False);
+    if TNotExpr(AExpr).Expr.ResolvedType = nil then Exit(False);
+    AExpr.ResolvedType := TNotExpr(AExpr).Expr.ResolvedType;
+    Exit(True);
+  end;
+  if AExpr is TNegExpr then
+  begin
+    if not BindImportedInlineExpr(TNegExpr(AExpr).Expr, ADecl, ATable) then Exit(False);
+    if TNegExpr(AExpr).Expr.ResolvedType = nil then Exit(False);
+    AExpr.ResolvedType := TNegExpr(AExpr).Expr.ResolvedType;
+    Exit(True);
+  end;
+  if AExpr is TBinaryExpr then
+  begin
+    Bin := TBinaryExpr(AExpr);
+    if not BindImportedInlineExpr(Bin.Left, ADecl, ATable) then Exit(False);
+    if not BindImportedInlineExpr(Bin.Right, ADecl, ATable) then Exit(False);
+    if (Bin.Left.ResolvedType = nil) or (Bin.Right.ResolvedType = nil) then Exit(False);
+    LK := Bin.Left.ResolvedType.Kind;
+    RK := Bin.Right.ResolvedType.Kind;
+    case Bin.Op of
+      boEQ, boNE, boLT, boGT, boLE, boGE:
+        Bin.ResolvedType := ATable.TypeBoolean;
+      boSlash:
+        Bin.ResolvedType := ATable.TypeDouble;
+      boAnd, boOr, boXor:
+      begin
+        if (LK = tyBoolean) and (RK = tyBoolean) then
+          Bin.ResolvedType := ATable.TypeBoolean
+        else if (LK = tyUInt64) or (RK = tyUInt64) then
+          Bin.ResolvedType := ATable.TypeUInt64
+        else
+          Bin.ResolvedType := ATable.TypeInt64;
+      end;
+      boAdd, boSub, boMul, boDiv, boMod, boShl, boShr, boSar:
+      begin
+        if (LK = tyDouble) or (RK = tyDouble) then
+          Bin.ResolvedType := ATable.TypeDouble
+        else if (LK = tySingle) or (RK = tySingle) then
+          Bin.ResolvedType := ATable.TypeSingle
+        else if (LK = tyUInt64) or (RK = tyUInt64) then
+          Bin.ResolvedType := ATable.TypeUInt64
+        else
+          Bin.ResolvedType := ATable.TypeInt64;
+      end;
+    else
+      Exit(False);
+    end;
+    Exit(True);
+  end;
+end;
+
+function BindImportedInlineStmt(AStmt: TASTStmt; ADecl: TMethodDecl;
+  ATable: TSymbolTable): Boolean;
+var
+  I, J: Int;
+  Cmp: TCompoundStmt;
+  Asg: TAssignment;
+  Ifs: TIfStmt;
+  Cs: TCaseStmt;
+  Br: TCaseBranch;
+begin
+  Result := False;
+  if AStmt = nil then Exit(True);
+  if AStmt is TCompoundStmt then
+  begin
+    Cmp := TCompoundStmt(AStmt);
+    for I := 0 to Cmp.Stmts.Count - 1 do
+      if not BindImportedInlineStmt(TASTStmt(Cmp.Stmts.Items[I]), ADecl, ATable) then
+        Exit(False);
+    Exit(True);
+  end;
+  if AStmt is TAssignment then
+  begin
+    Asg := TAssignment(AStmt);
+    if (not SameText(Asg.Name, 'Result')) or (ADecl.ResolvedReturnType = nil) then
+      Exit(False);
+    Asg.ResolvedLhsType := ADecl.ResolvedReturnType;
+    Asg.IsGlobal := False;
+    Asg.IsThreadVar := False;
+    Asg.IsVarParam := False;
+    Asg.IsWeakLhs := False;
+    Exit(BindImportedInlineExpr(Asg.Expr, ADecl, ATable));
+  end;
+  if AStmt is TIfStmt then
+  begin
+    Ifs := TIfStmt(AStmt);
+    if not BindImportedInlineExpr(Ifs.Condition, ADecl, ATable) then Exit(False);
+    if not BindImportedInlineStmt(Ifs.ThenStmt, ADecl, ATable) then Exit(False);
+    if (Ifs.ElseStmt <> nil) and
+       not BindImportedInlineStmt(Ifs.ElseStmt, ADecl, ATable) then Exit(False);
+    Exit(True);
+  end;
+  if AStmt is TExitStmt then
+    Exit((TExitStmt(AStmt).Value = nil) and (TExitStmt(AStmt).ResultAssign = nil));
+  if AStmt is TCaseStmt then
+  begin
+    Cs := TCaseStmt(AStmt);
+    if Cs.IsStringCase then Exit(False);
+    if not BindImportedInlineExpr(Cs.Selector, ADecl, ATable) then Exit(False);
+    for I := 0 to Cs.Branches.Count - 1 do
+    begin
+      Br := TCaseBranch(Cs.Branches.Items[I]);
+      for J := 0 to Br.Values.Count - 1 do
+        if not BindImportedInlineExpr(TASTExpr(Br.Values.Items[J]), ADecl, ATable) then
+          Exit(False);
+      if not BindImportedInlineStmt(Br.Stmt, ADecl, ATable) then Exit(False);
+    end;
+    if (Cs.ElseStmt <> nil) and
+       not BindImportedInlineStmt(Cs.ElseStmt, ADecl, ATable) then Exit(False);
+    Exit(True);
+  end;
+end;
+
+procedure BindImportedInlineBody(ADecl: TMethodDecl; ASrcBlock: TBlock;
+  ATable: TSymbolTable);
+var
+  Cloned: TBlock;
+  I: Int;
+begin
+  if (ADecl = nil) or (ASrcBlock = nil) or (ATable = nil) then Exit;
+  if (ADecl.Params = nil) or (ADecl.Body <> nil) then Exit;
+  Cloned := CloneBlock(ASrcBlock);
+  ADecl.Body := Cloned;
+  ADecl.IsInlineCandidate := True;
+  if not IsCrossUnitInlineSafeDecl(ADecl) then
+  begin
+    ADecl.IsInlineCandidate := False;
+    ADecl.Body.Free();
+    ADecl.Body := nil;
+    Exit;
+  end;
+  for I := 0 to Cloned.Stmts.Count - 1 do
+    if not BindImportedInlineStmt(TASTStmt(Cloned.Stmts.Items[I]), ADecl, ATable) then
+    begin
+      ADecl.IsInlineCandidate := False;
+      ADecl.Body.Free();
+      ADecl.Body := nil;
+      Exit;
+    end;
+  ADecl.IsCrossUnitInlineSafe := True;
+end;
+
 procedure RegisterRoutines(AIface: TUnitInterface; ATable: TSymbolTable;
                            ASemantic: TSemanticAnalyser);
 var
@@ -1668,6 +1883,7 @@ var
   Param: TMethodParam;
   PDesc: TParamDesc;
   MDecl: TMethodDecl;
+  InlBody: TInlineBody;
 begin
   for I := 0 to AIface.Routines.Count - 1 do
   begin
@@ -1695,6 +1911,12 @@ begin
     if ASemantic <> nil then
     begin
       MDecl := SynthesiseMethodDecl(Sig, AIface.Name, ATable, ASemantic);
+      if (not Sig.IsOverload) and (not Sig.IsExternal) then
+      begin
+        InlBody := AIface.FindInlineBody(Sig.Name);
+        if (InlBody <> nil) and (InlBody.Block <> nil) then
+          BindImportedInlineBody(MDecl, InlBody.Block, ATable);
+      end;
       ATable.OwnImportedDecl(MDecl);
       Sym.Decl := MDecl;
       ASemantic.RegisterImportedRoutine(Sig.Name, MDecl);

@@ -4,6 +4,7 @@
   SPDX-License-Identifier: Apache-2.0 WITH Swift-exception
   Licensed under the Apache License v2.0 with Runtime Library Exception.
   See LICENSE file in the project root for full license terms.
+  Modified 2026: Added rtl-lib= and lib= keys in blaise.cfg for source-free .a archives.
 }
 
 unit uConfig;
@@ -31,6 +32,14 @@ procedure ParseConfigLines(ALines: TStringList; const ABaseDir: string;
 procedure ParseConfigLines(ALines: TStringList; const ABaseDir: string;
   APaths: TStringList; var ARtlSrc, ARtlCache: string); overload;
 
+{ Full parser supporting `rtl-lib=<dir>`, `debug-lib=<dir>` and repeatable `lib=<file.a>`. }
+procedure ParseConfigLines(ALines: TStringList; const ABaseDir: string;
+  APaths: TStringList; var ARtlSrc, ARtlCache, ARtlLib, ADebugLib: string;
+  ALibs: TStringList); overload;
+procedure ParseConfigLines(ALines: TStringList; const ABaseDir: string;
+  APaths: TStringList; var ARtlSrc, ARtlCache, ARtlLib: string;
+  ALibs: TStringList); overload;
+
 { Convenience overload for callers that only want unit-paths (ignores rtl-src). }
 procedure ParseConfigLines(ALines: TStringList; const ABaseDir: string;
   APaths: TStringList); overload;
@@ -38,7 +47,13 @@ procedure ParseConfigLines(ALines: TStringList; const ABaseDir: string;
 { Load the resolved blaise.cfg: appends unit-path entries to APaths and returns
   any rtl-src via ARtlSrc and rtl-cache via ARtlCache (each unchanged if the
   file has none / no file). }
-procedure LoadConfigPaths(APaths: TStringList; var ARtlSrc, ARtlCache: string);
+procedure LoadConfigPaths(APaths: TStringList; var ARtlSrc, ARtlCache: string); overload;
+
+{ Full loader returning rtl-lib, debug-lib and repeatable lib= archive paths. }
+procedure LoadConfigPaths(APaths: TStringList; var ARtlSrc, ARtlCache, ARtlLib, ADebugLib: string;
+  ALibs: TStringList); overload;
+procedure LoadConfigPaths(APaths: TStringList; var ARtlSrc, ARtlCache, ARtlLib: string;
+  ALibs: TStringList); overload;
 
 implementation
 
@@ -96,7 +111,8 @@ begin
 end;
 
 procedure ParseConfigLines(ALines: TStringList; const ABaseDir: string;
-  APaths: TStringList; var ARtlSrc, ARtlCache: string);
+  APaths: TStringList; var ARtlSrc, ARtlCache, ARtlLib, ADebugLib: string;
+  ALibs: TStringList);
 var
   I:     Int;
   Line:  string;
@@ -122,9 +138,39 @@ begin
       ARtlSrc := ResolveCfgPath(Value, ABaseDir)
     else if SameText(Key, 'rtl-cache') then
       ARtlCache := ResolveCfgPath(Value, ABaseDir)
+    else if SameText(Key, 'rtl-lib') then
+      ARtlLib := ResolveCfgPath(Value, ABaseDir)
+    else if SameText(Key, 'debug-lib') then
+      ADebugLib := ResolveCfgPath(Value, ABaseDir)
+    else if SameText(Key, 'lib') then
+    begin
+      if ALibs <> nil then
+        ALibs.Add(ResolveCfgPath(Value, ABaseDir));
+    end
     else
       ; { silently skip unrecognised keys }
   end;
+end;
+
+procedure ParseConfigLines(ALines: TStringList; const ABaseDir: string;
+  APaths: TStringList; var ARtlSrc, ARtlCache, ARtlLib: string;
+  ALibs: TStringList);
+var
+  IgnoredDebugLib: string;
+begin
+  IgnoredDebugLib := '';
+  ParseConfigLines(ALines, ABaseDir, APaths, ARtlSrc, ARtlCache,
+    ARtlLib, IgnoredDebugLib, ALibs);
+end;
+
+procedure ParseConfigLines(ALines: TStringList; const ABaseDir: string;
+  APaths: TStringList; var ARtlSrc, ARtlCache: string);
+var
+  IgnoredRtlLib: string;
+begin
+  IgnoredRtlLib := '';
+  ParseConfigLines(ALines, ABaseDir, APaths, ARtlSrc, ARtlCache,
+    IgnoredRtlLib, nil);
 end;
 
 procedure ParseConfigLines(ALines: TStringList; const ABaseDir: string;
@@ -145,7 +191,8 @@ begin
   ParseConfigLines(ALines, ABaseDir, APaths, IgnoredRtlSrc);
 end;
 
-procedure LoadConfigPaths(APaths: TStringList; var ARtlSrc, ARtlCache: string);
+procedure LoadConfigPaths(APaths: TStringList; var ARtlSrc, ARtlCache, ARtlLib, ADebugLib: string;
+  ALibs: TStringList);
 var
   CfgFile: string;
   Lines:   TStringList;
@@ -158,10 +205,27 @@ begin
   try
     Lines.LoadFromFile(CfgFile);
     BaseDir := ExtractFilePath(CfgFile);
-    ParseConfigLines(Lines, BaseDir, APaths, ARtlSrc, ARtlCache);
+    ParseConfigLines(Lines, BaseDir, APaths, ARtlSrc, ARtlCache, ARtlLib, ADebugLib, ALibs);
   finally
     Lines.Free();
   end;
+end;
+
+procedure LoadConfigPaths(APaths: TStringList; var ARtlSrc, ARtlCache, ARtlLib: string;
+  ALibs: TStringList);
+var
+  IgnoredDebugLib: string;
+begin
+  IgnoredDebugLib := '';
+  LoadConfigPaths(APaths, ARtlSrc, ARtlCache, ARtlLib, IgnoredDebugLib, ALibs);
+end;
+
+procedure LoadConfigPaths(APaths: TStringList; var ARtlSrc, ARtlCache: string);
+var
+  IgnoredRtlLib: string;
+begin
+  IgnoredRtlLib := '';
+  LoadConfigPaths(APaths, ARtlSrc, ARtlCache, IgnoredRtlLib, nil);
 end;
 
 end.

@@ -109,6 +109,84 @@ type
     function ProcPollRead(AFds: Pointer; ACount, ATimeoutMs: Int32;
       AReady: Pointer): Int32; override;
   end;
+{ Flat platform primitives (linker-GC friendly; no vtable pinning) }
+function _Plat_FileExists(const APath: string): Boolean;
+procedure _Plat_DeleteFile(const APath: string);
+function _Plat_RenameFile(const AOldPath, ANewPath: string): Boolean;
+function _Plat_ReadFile(const APath: string): string;
+function _Plat_WriteFile(const APath, AContent: string): Int32;
+function _Plat_AppendFile(const APath, AContent: string): Int32;
+function _Plat_FileAge(const APath: string): Int64;
+function _Plat_DirectoryExists(const APath: string): Boolean;
+function _Plat_PathKind(const APath: string; AFollowLinks: Boolean): Int32;
+function _Plat_ForceDirectories(const APath: string): Boolean;
+function _Plat_RemoveDir(const APath: string): Boolean;
+function _Plat_GetCurrentDir: string;
+function _Plat_SetCurrentDir(const APath: string): Boolean;
+function _Plat_ListDir(const APath: string): string;
+function _Plat_GetTempDir: string;
+function _Plat_GetTempFileName(const ADir, APrefix: string): string;
+function _Plat_GetProcessID: Int32;
+function _Plat_ReadLink(const APath: string): string;
+function _Plat_MakeExecutable(const APath: string): Boolean;
+function _Plat_RandomBytes(ABuf: Pointer; ACount: Int): Boolean;
+function _Plat_GetEnvVar(const AName: string): string;
+procedure _Plat_Sleep(AMilliseconds: Int32);
+procedure _Plat_Halt(AExitCode: Int32);
+function _Plat_Exec(const ACmd: string): Int32;
+function _Plat_ParamCount: Int32;
+function _Plat_ParamStr(AIndex: Int32): string;
+procedure _Plat_SysWriteStr(Fd: Int32; S: Pointer);
+procedure _Plat_SysWriteInt(Fd: Int32; N: Int32);
+procedure _Plat_SysWriteInt64(Fd: Int32; N: Int64);
+procedure _Plat_SysWriteUInt64(Fd: Int32; N: UInt64);
+procedure _Plat_SysWriteDouble(Fd: Int32; V: Float64);
+procedure _Plat_SysWriteSingle(Fd: Int32; V: Float32);
+procedure _Plat_SysWriteBool(Fd: Int32; B: Boolean);
+procedure _Plat_SysWriteNewline(Fd: Int32);
+function _Plat_FdOpenRead(Path: Pointer): Int32;
+function _Plat_FdOpenWrite(Path: Pointer): Int32;
+function _Plat_FdOpenAppend(Path: Pointer): Int32;
+function _Plat_FdRead(Fd: Int32; Buf: Pointer; Count: Int): Int;
+function _Plat_FdWrite(Fd: Int32; Buf: Pointer; Count: Int): Int;
+function _Plat_FdSeek(Fd: Int32; Offset: Int64; Origin: Int32): Int64;
+function _Plat_FdSize(Fd: Int32): Int64;
+procedure _Plat_FdClose(Fd: Int32);
+function _Plat_FsClose(Fd: Int32): Int32;
+function _Plat_FsUnlink(const APath: string): Int32;
+function _Plat_FsRmdir(const APath: string): Int32;
+function _Plat_FsMkdir(const APath: string; AMode: Int32): Int32;
+function _Plat_FsRename(const AOldPath, ANewPath: string): Int32;
+function _Plat_FsChmod(const APath: string; AMode: Int32): Int32;
+function _Plat_FsSymlink(const ATarget, ALinkPath: string): Int32;
+function _Plat_FsReadlink(const APath: string; ABuf: Pointer; ASize: Int64): Int64;
+function _Plat_FsAccess(const APath: string; AMode: Int32): Int32;
+function _Plat_FsSetModified(const APath: string; ASec, ANSec: Int64): Int32;
+function _Plat_FsIsHidden(const APath: string): Boolean;
+function _Plat_FsMoveToTrash(const APath: string): Int32;
+function _Plat_IsTerminal(AFd: Int32): Boolean;
+function _Plat_TimeNow: Int64;
+function _Plat_TimeLocalOffsetSecs: Int32;
+procedure _Plat_TimeSplit(Nanos: Int64; out Year, Month, Day, Hour, Min, Sec, NSec: Int32);
+function _Plat_TimeJoin(Year, Month, Day, Hour, Min, Sec, NSec: Int32): Int64;
+function _Plat_TimeIsLeapYear(Year: Int32): Int32;
+function _Plat_TimeDaysInMonth(Year, Month: Int32): Int32;
+function _Plat_ProcessCreate: Pointer;
+procedure _Plat_ProcessSetExe(Proc: Pointer; ExeStr: Pointer);
+procedure _Plat_ProcessAddArg(Proc: Pointer; ArgStr: Pointer);
+procedure _Plat_ProcessExecute(Proc: Pointer);
+function _Plat_ProcessRunning(Proc: Pointer): Int32;
+function _Plat_ProcessReadOutput(Proc: Pointer): Pointer;
+procedure _Plat_ProcessWaitOnExit(Proc: Pointer);
+function _Plat_ProcessExitCode(Proc: Pointer): Int32;
+procedure _Plat_ProcessFree(Proc: Pointer);
+function _Plat_ProcSpawn(const AExe, AArgs, AEnv, ACwd: string; AUseEnv: Int32; AFds, AChild: Pointer): Int32;
+function _Plat_ProcWait(AChild: Int64; ABlock: Int32; AExitCode: Pointer): Int32;
+function _Plat_ProcSignal(AChild: Int64; AForce: Int32): Int32;
+function _Plat_ProcPid(AChild: Int64): Int32;
+procedure _Plat_ProcRelease(AChild: Int64);
+function _Plat_ProcPollRead(AFds: Pointer; ACount, ATimeoutMs: Int32; AReady: Pointer): Int32;
+
 
 { argc/argv as runtime.start.windows built them, UTF-8; creates the platform
   object. }
@@ -217,6 +295,8 @@ function W32MultiByteToWideChar(ACodePage, AFlags: UInt32; AMulti: Pointer;
 function W32WideCharToMultiByte(ACodePage, AFlags: UInt32; AWide: Pointer;
   AWideCount: Int32; AMulti: Pointer; AMultiSize: Int32; ADefault: Pointer;
   AUsedDefault: Pointer): Int32; external 'kernel32' name 'WideCharToMultiByte';
+function W32GetCommandLineW: Pointer;
+  external 'kernel32' name 'GetCommandLineW';
 function W32CreateFileW(AName: Pointer; AAccess, AShare: UInt32;
   ASecurity: Pointer; ADisposition, AFlags: UInt32;
   ATemplate: Pointer): Pointer; external 'kernel32' name 'CreateFileW';
@@ -447,6 +527,7 @@ type
 var
   GArgC: Int32;
   GArgV: Pointer;
+  GArgsReady: Boolean;
   GEnvVector: Pointer;
   { Mixed into temporary file names, so two names made in one clock tick
     differ. }
@@ -809,37 +890,37 @@ end;
 { Console I/O                                                          }
 { ================================================================== }
 
-procedure TRtlPlatformWindows.SysWriteStr(Fd: Int32; S: Pointer);
+procedure _Plat_SysWriteStr(Fd: Int32; S: Pointer);
 begin
   WriteAll(Fd, PChar(S), StrBytes(S));
 end;
 
-procedure TRtlPlatformWindows.SysWriteInt(Fd: Int32; N: Int32);
+procedure _Plat_SysWriteInt(Fd: Int32; N: Int32);
 begin
   WriteOwned(Fd, _IntToStr(N));
 end;
 
-procedure TRtlPlatformWindows.SysWriteInt64(Fd: Int32; N: Int64);
+procedure _Plat_SysWriteInt64(Fd: Int32; N: Int64);
 begin
   WriteOwned(Fd, _Int64ToStr(N));
 end;
 
-procedure TRtlPlatformWindows.SysWriteUInt64(Fd: Int32; N: UInt64);
+procedure _Plat_SysWriteUInt64(Fd: Int32; N: UInt64);
 begin
   WriteOwned(Fd, _UInt64ToStr(N));
 end;
 
-procedure TRtlPlatformWindows.SysWriteDouble(Fd: Int32; V: Float64);
+procedure _Plat_SysWriteDouble(Fd: Int32; V: Float64);
 begin
   WriteOwned(Fd, _DoubleToStr(V));
 end;
 
-procedure TRtlPlatformWindows.SysWriteSingle(Fd: Int32; V: Float32);
+procedure _Plat_SysWriteSingle(Fd: Int32; V: Float32);
 begin
   WriteOwned(Fd, _SingleToStr(V));
 end;
 
-procedure TRtlPlatformWindows.SysWriteBool(Fd: Int32; B: Boolean);
+procedure _Plat_SysWriteBool(Fd: Int32; B: Boolean);
 const
   STrue = 'True';
   SFalse = 'False';
@@ -851,7 +932,7 @@ begin
 end;
 
 { D4: a line ends with CR LF on Windows. }
-procedure TRtlPlatformWindows.SysWriteNewline(Fd: Int32);
+procedure _Plat_SysWriteNewline(Fd: Int32);
 const
   CRLF = #13#10;
 begin
@@ -862,12 +943,12 @@ end;
 { Files                                                                }
 { ================================================================== }
 
-function TRtlPlatformWindows.FileExists(const APath: string): Boolean;
+function _Plat_FileExists(const APath: string): Boolean;
 begin
   Result := PathAttributes(APath) <> INVALID_FILE_ATTRIBUTES;
 end;
 
-procedure TRtlPlatformWindows.DeleteFile(const APath: string);
+procedure _Plat_DeleteFile(const APath: string);
 var
   W: Pointer;
 begin
@@ -877,7 +958,7 @@ begin
 end;
 
 { rename(2) replaces an existing target, and so does this. }
-function TRtlPlatformWindows.RenameFile(const AOldPath, ANewPath: string): Boolean;
+function _Plat_RenameFile(const AOldPath, ANewPath: string): Boolean;
 var
   WOld, WNew: Pointer;
 begin
@@ -889,7 +970,7 @@ begin
   _BlaiseFreeMem(WNew);
 end;
 
-function TRtlPlatformWindows.ReadFile(const APath: string): string;
+function _Plat_ReadFile(const APath: string): string;
 var
   H: Pointer;
   Size, Got: Int64;
@@ -930,7 +1011,7 @@ begin
   Result := StrAdopt(R);
 end;
 
-function TRtlPlatformWindows.WriteFile(const APath, AContent: string): Int32;
+function _Plat_WriteFile(const APath, AContent: string): Int32;
 var
   H: Pointer;
 begin
@@ -941,7 +1022,7 @@ begin
   W32CloseHandle(H);
 end;
 
-function TRtlPlatformWindows.AppendFile(const APath, AContent: string): Int32;
+function _Plat_AppendFile(const APath, AContent: string): Int32;
 var
   H: Pointer;
 begin
@@ -954,7 +1035,7 @@ begin
   W32CloseHandle(H);
 end;
 
-function TRtlPlatformWindows.FileAge(const APath: string): Int64;
+function _Plat_FileAge(const APath: string): Int64;
 var
   Attrs: UInt32;
   Size, WriteTime, Sec, NSec: Int64;
@@ -969,7 +1050,7 @@ end;
 { Directories                                                          }
 { ================================================================== }
 
-function TRtlPlatformWindows.DirectoryExists(const APath: string): Boolean;
+function _Plat_DirectoryExists(const APath: string): Boolean;
 var
   Attrs: UInt32;
 begin
@@ -979,7 +1060,7 @@ begin
 end;
 
 { A reparse point -- a symbolic link or a junction -- is the link kind. }
-function TRtlPlatformWindows.PathKind(const APath: string; AFollowLinks: Boolean): Int32;
+function _Plat_PathKind(const APath: string; AFollowLinks: Boolean): Int32;
 var
   Attrs: UInt32;
   Size, WriteTime: Int64;
@@ -989,7 +1070,7 @@ begin
   Result := KindOfAttributes(Attrs, AFollowLinks);
 end;
 
-function TRtlPlatformWindows.ForceDirectories(const APath: string): Boolean;
+function _Plat_ForceDirectories(const APath: string): Boolean;
 var
   Len, I, Start, Seps: Int;
   P: PChar;
@@ -1041,7 +1122,7 @@ begin
 end;
 
 { As on POSIX, the result does not report whether the directory went. }
-function TRtlPlatformWindows.RemoveDir(const APath: string): Boolean;
+function _Plat_RemoveDir(const APath: string): Boolean;
 var
   W: Pointer;
 begin
@@ -1052,7 +1133,7 @@ begin
 end;
 
 { The current directory, ending in a separator. }
-function TRtlPlatformWindows.GetCurrentDir: string;
+function _Plat_GetCurrentDir: string;
 var
   Units, Got: UInt32;
   Buf: Pointer;
@@ -1068,7 +1149,7 @@ begin
     Result := Result + '\';
 end;
 
-function TRtlPlatformWindows.SetCurrentDir(const APath: string): Boolean;
+function _Plat_SetCurrentDir(const APath: string): Boolean;
 var
   W: Pointer;
 begin
@@ -1077,7 +1158,7 @@ begin
   _BlaiseFreeMem(W);
 end;
 
-function TRtlPlatformWindows.ListDir(const APath: string): string;
+function _Plat_ListDir(const APath: string): string;
 var
   Data: array[0..FIND_DATA_SIZE - 1] of Byte;
   W, Find, Name: Pointer;
@@ -1110,7 +1191,7 @@ end;
 { ================================================================== }
 
 { GetTempPathW's directory, which ends in a separator. }
-function TRtlPlatformWindows.GetTempDir: string;
+function _Plat_GetTempDir: string;
 var
   Units, Got: UInt32;
   Buf: Pointer;
@@ -1127,7 +1208,7 @@ end;
 { As mkstemp: ADir (the temporary directory when empty), APrefix and six
   random letters and digits, created empty so no other caller gets the
   name. }
-function TRtlPlatformWindows.GetTempFileName(const ADir, APrefix: string): string;
+function _Plat_GetTempFileName(const ADir, APrefix: string): string;
 const
   Alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
 var
@@ -1137,7 +1218,7 @@ var
   H: Pointer;
 begin
   if Length(ADir) = 0 then
-    Dir := Self.GetTempDir()
+    Dir := _Plat_GetTempDir()
   else
     Dir := ADir;
   Result := '';
@@ -1167,7 +1248,7 @@ begin
   end;
 end;
 
-function TRtlPlatformWindows.GetProcessID: Int32;
+function _Plat_GetProcessID: Int32;
 begin
   Result := Int32(W32GetCurrentProcessId());
 end;
@@ -1175,14 +1256,14 @@ end;
 { A Windows symbolic link is a reparse point that the file APIs follow; the
   compiler asks only to find its own installation, which ParamStr(0)
   already names in full here, so no link target is reported. }
-function TRtlPlatformWindows.ReadLink(const APath: string): string;
+function _Plat_ReadLink(const APath: string): string;
 begin
   Result := '';
 end;
 
 { The system's preferred RNG (no algorithm handle), in chunks a UInt32 can
   count. }
-function TRtlPlatformWindows.RandomBytes(ABuf: Pointer; ACount: Int): Boolean;
+function _Plat_RandomBytes(ABuf: Pointer; ACount: Int): Boolean;
 var
   Done, N: Int;
   H: Pointer;
@@ -1212,12 +1293,12 @@ begin
 end;
 
 { A file is executable by its extension; nothing to mark. }
-function TRtlPlatformWindows.MakeExecutable(const APath: string): Boolean;
+function _Plat_MakeExecutable(const APath: string): Boolean;
 begin
-  Result := Self.FileExists(APath);
+  Result := _Plat_FileExists(APath);
 end;
 
-function TRtlPlatformWindows.GetEnvVar(const AName: string): string;
+function _Plat_GetEnvVar(const AName: string): string;
 var
   W, Buf: Pointer;
   Units, Got: UInt32;
@@ -1236,12 +1317,12 @@ begin
   _BlaiseFreeMem(W);
 end;
 
-procedure TRtlPlatformWindows.Sleep(AMilliseconds: Int32);
+procedure _Plat_Sleep(AMilliseconds: Int32);
 begin
   W32Sleep(UInt32(AMilliseconds));
 end;
 
-procedure TRtlPlatformWindows.Halt(AExitCode: Int32);
+procedure _Plat_Halt(AExitCode: Int32);
 begin
   _exit_running_handlers(AExitCode);
 end;
@@ -1249,12 +1330,12 @@ end;
 { ACmd through cmd.exe /c (/d: no AutoRun commands; /s: the outer quotes are
   removed and the rest is kept as written).  The command's exit code, or
   127 when cmd.exe cannot be started. }
-function TRtlPlatformWindows.Exec(const ACmd: string): Int32;
+function _Plat_Exec(const ACmd: string): Int32;
 var
   Shell: string;
   H: Pointer;
 begin
-  Shell := Self.GetEnvVar('ComSpec');
+  Shell := _Plat_GetEnvVar('ComSpec');
   if Shell = '' then
     Shell := 'cmd.exe';
   H := StartProcess(QuoteArg(Shell) + ' /d /s /c "' + ACmd + '"',
@@ -1268,8 +1349,131 @@ begin
   W32CloseHandle(H);
 end;
 
-function TRtlPlatformWindows.ParamCount: Int32;
+procedure SplitCommandLine(ALine: PChar; out AArgc: Int32; out AArgv: Pointer);
+var
+  Len, P, N, K, Count: Int;
+  Args: array of string;
+  Cur: string;
+  InQuote: Boolean;
+  Vec: PPointer;
+  Buf: PChar;
+  I, J: Int;
 begin
+  Len := 0;
+  while ALine[Len] <> #0 do
+    Len := Len + 1;
+  SetLength(Args, 0);
+  P := 0;
+  Cur := '';
+  if (Len > 0) and (ALine[0] = '"') then
+  begin
+    P := 1;
+    while (P < Len) and (ALine[P] <> '"') do
+    begin
+      Cur := Cur + Chr(Ord(ALine[P]));
+      P := P + 1;
+    end;
+    if P < Len then P := P + 1;
+  end
+  else
+    while (P < Len) and (ALine[P] <> ' ') and (ALine[P] <> #9) do
+    begin
+      Cur := Cur + Chr(Ord(ALine[P]));
+      P := P + 1;
+    end;
+  SetLength(Args, 1);
+  Args[0] := Cur;
+  while True do
+  begin
+    while (P < Len) and ((ALine[P] = ' ') or (ALine[P] = #9)) do
+      P := P + 1;
+    if P >= Len then Break;
+    Cur := '';
+    InQuote := False;
+    while (P < Len) and (InQuote or ((ALine[P] <> ' ') and (ALine[P] <> #9))) do
+    begin
+      if ALine[P] = '\' then
+      begin
+        N := 0;
+        while (P < Len) and (ALine[P] = '\') do
+        begin
+          N := N + 1;
+          P := P + 1;
+        end;
+        if (P < Len) and (ALine[P] = '"') then
+        begin
+          for K := 1 to N div 2 do
+            Cur := Cur + '\';
+          if N mod 2 = 1 then
+          begin
+            Cur := Cur + '"';
+            P := P + 1;
+          end;
+        end
+        else
+          for K := 1 to N do
+            Cur := Cur + '\';
+      end
+      else if ALine[P] = '"' then
+      begin
+        if InQuote and (P + 1 < Len) and (ALine[P + 1] = '"') then
+        begin
+          Cur := Cur + '"';
+          P := P + 2;
+        end
+        else
+        begin
+          InQuote := not InQuote;
+          P := P + 1;
+        end;
+      end
+      else
+      begin
+        Cur := Cur + Chr(Ord(ALine[P]));
+        P := P + 1;
+      end;
+    end;
+    SetLength(Args, Length(Args) + 1);
+    Args[Length(Args) - 1] := Cur;
+  end;
+  Count := Length(Args);
+  Vec := PPointer(_BlaiseGetMem((Count + 1) * SizeOf(Pointer)));
+  for I := 0 to Count - 1 do
+  begin
+    Buf := PChar(_BlaiseGetMem(Length(Args[I]) + 1));
+    for J := 0 to Length(Args[I]) - 1 do
+      Buf[J] := PChar(Args[I])[J];
+    Buf[Length(Args[I])] := #0;
+    PPointer(Pointer(Vec) + I * SizeOf(Pointer))^ := Buf;
+  end;
+  PPointer(Pointer(Vec) + Count * SizeOf(Pointer))^ := nil;
+  AArgc := Count;
+  AArgv := Vec;
+end;
+
+function CommandLineUtf8: PChar;
+var
+  Wide: Pointer;
+  N: Int32;
+begin
+  Wide := W32GetCommandLineW();
+  N := W32WideCharToMultiByte(CP_UTF8, 0, Wide, -1, nil, 0, nil, nil);
+  Result := PChar(_BlaiseGetMem(N + 1));
+  W32WideCharToMultiByte(CP_UTF8, 0, Wide, -1, Result, N, nil, nil);
+  Result[N] := #0;
+end;
+
+procedure EnsureArgs;
+begin
+  if GArgsReady then Exit;
+  GArgsReady := True;
+  if GArgV = nil then
+    SplitCommandLine(CommandLineUtf8(), GArgC, GArgV);
+end;
+
+function _Plat_ParamCount: Int32;
+begin
+  EnsureArgs();
   if GArgC > 0 then
     Result := GArgC - 1
   else
@@ -1280,7 +1484,7 @@ end;
   Delphi and FPC give it on Windows: the command line holds only what the
   user typed, a bare blaise.exe found in the current directory or on the
   PATH, and the compiler finds its blaise.cfg beside its own image. }
-function TRtlPlatformWindows.ParamStr(AIndex: Int32): string;
+function _Plat_ParamStr(AIndex: Int32): string;
 var
   Slot: PPChar;
   Buf: Pointer;
@@ -1305,6 +1509,7 @@ begin
       Size := Size * 2;
     end;
   end;
+  EnsureArgs();
   if (GArgV = nil) or (AIndex < 0) or (AIndex >= GArgC) then
     Exit('');
   Slot := PPChar(GArgV + AIndex * SizeOf(Pointer));
@@ -1325,19 +1530,19 @@ begin
     W32CloseHandle(H);
 end;
 
-function TRtlPlatformWindows.FdOpenRead(Path: Pointer): Int32;
+function _Plat_FdOpenRead(Path: Pointer): Int32;
 begin
   Result := DescriptorOf(OpenPath(StrOfData(Path), GENERIC_READ,
     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL));
 end;
 
-function TRtlPlatformWindows.FdOpenWrite(Path: Pointer): Int32;
+function _Plat_FdOpenWrite(Path: Pointer): Int32;
 begin
   Result := DescriptorOf(OpenPath(StrOfData(Path), GENERIC_WRITE,
     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL));
 end;
 
-function TRtlPlatformWindows.FdOpenAppend(Path: Pointer): Int32;
+function _Plat_FdOpenAppend(Path: Pointer): Int32;
 begin
   Result := DescriptorOf(OpenPath(StrOfData(Path),
     FILE_APPEND_DATA or SYNCHRONIZE, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL));
@@ -1345,14 +1550,14 @@ end;
 
 { read(2) (runtime.syscall.windows): a pipe whose writer has gone reads as
   the end of the data, as on POSIX, and a socket reads the Winsock way. }
-function TRtlPlatformWindows.FdRead(Fd: Int32; Buf: Pointer; Count: Int): Int;
+function _Plat_FdRead(Fd: Int32; Buf: Pointer; Count: Int): Int;
 begin
   if (Fd < 0) or (Count <= 0) then
     Exit(0);
   Result := _sys_read(Fd, Buf, Count);
 end;
 
-function TRtlPlatformWindows.FdWrite(Fd: Int32; Buf: Pointer; Count: Int): Int;
+function _Plat_FdWrite(Fd: Int32; Buf: Pointer; Count: Int): Int;
 begin
   if (Fd < 0) or (Count <= 0) then
     Exit(0);
@@ -1360,7 +1565,7 @@ begin
 end;
 
 { Origin 0, 1 and 2 are FILE_BEGIN, FILE_CURRENT and FILE_END. }
-function TRtlPlatformWindows.FdSeek(Fd: Int32; Offset: Int64; Origin: Int32): Int64;
+function _Plat_FdSeek(Fd: Int32; Offset: Int64; Origin: Int32): Int64;
 var
   H: Pointer;
   NewPos: Int64;
@@ -1379,7 +1584,7 @@ begin
   Result := NewPos;
 end;
 
-function TRtlPlatformWindows.FdSize(Fd: Int32): Int64;
+function _Plat_FdSize(Fd: Int32): Int64;
 var
   H: Pointer;
   Size: Int64;
@@ -1392,7 +1597,7 @@ begin
 end;
 
 { The standard descriptors stay open; a socket closes the Winsock way. }
-procedure TRtlPlatformWindows.FdClose(Fd: Int32);
+procedure _Plat_FdClose(Fd: Int32);
 begin
   if Fd >= 0 then
     _WinFdClose(Fd);
@@ -1525,14 +1730,14 @@ begin
   Result := (Ext = 'exe') or (Ext = 'com') or (Ext = 'bat') or (Ext = 'cmd');
 end;
 
-function TRtlPlatformWindows.FsClose(Fd: Int32): Int32;
+function _Plat_FsClose(Fd: Int32): Int32;
 begin
   Result := _WinFdClose(Fd);
 end;
 
 { A link to a directory is a directory entry on Windows, removed with
   RemoveDirectoryW; a real directory is refused, as unlink(2) refuses it. }
-function TRtlPlatformWindows.FsUnlink(const APath: string): Int32;
+function _Plat_FsUnlink(const APath: string): Int32;
 var
   W: Pointer;
   Attrs: UInt32;
@@ -1559,7 +1764,7 @@ begin
   _BlaiseFreeMem(W);
 end;
 
-function TRtlPlatformWindows.FsRmdir(const APath: string): Int32;
+function _Plat_FsRmdir(const APath: string): Int32;
 var
   W: Pointer;
 begin
@@ -1569,7 +1774,7 @@ begin
 end;
 
 { Windows has no mode bits; AMode is not used. }
-function TRtlPlatformWindows.FsMkdir(const APath: string; AMode: Int32): Int32;
+function _Plat_FsMkdir(const APath: string; AMode: Int32): Int32;
 var
   W: Pointer;
 begin
@@ -1580,7 +1785,7 @@ end;
 
 { Across volumes MoveFileExW fails with ERROR_NOT_SAME_DEVICE (EXDEV), as
   rename(2) does; the caller copies. }
-function TRtlPlatformWindows.FsRename(const AOldPath, ANewPath: string): Int32;
+function _Plat_FsRename(const AOldPath, ANewPath: string): Int32;
 var
   WOld, WNew: Pointer;
   OldAttrs, NewAttrs: UInt32;
@@ -1619,7 +1824,7 @@ end;
 { The owner-write bit decides READONLY, the one permission a file carries;
   a directory's READONLY has no such meaning, so a directory is left as it
   is. }
-function TRtlPlatformWindows.FsChmod(const APath: string; AMode: Int32): Int32;
+function _Plat_FsChmod(const APath: string; AMode: Int32): Int32;
 var
   W: Pointer;
   Attrs, Want: UInt32;
@@ -1648,7 +1853,7 @@ end;
   otherwise), marked a directory link when its target is a directory now.
   The target's '/' separators are stored as '\', which the link resolution
   needs; FsReadlink turns them back. }
-function TRtlPlatformWindows.FsSymlink(const ATarget, ALinkPath: string): Int32;
+function _Plat_FsSymlink(const ATarget, ALinkPath: string): Int32;
 var
   WTarget, WLink: Pointer;
   Attrs, Flags: UInt32;
@@ -1672,7 +1877,7 @@ end;
 { The link's print name (its target as written), else its substitute name
   without the NT '\??\' prefix; a junction reads like a symbolic link.  As
   readlink(2), the result is not NUL-terminated and is cut at ASize. }
-function TRtlPlatformWindows.FsReadlink(const APath: string; ABuf: Pointer;
+function _Plat_FsReadlink(const APath: string; ABuf: Pointer;
   ASize: Int64): Int64;
 var
   H, Buf, Names: Pointer;
@@ -1742,7 +1947,7 @@ end;
 { From the attributes: every entry is readable, a READONLY file is not
   writable, and a file is executable by its extension (a directory always
   is, as search permission). }
-function TRtlPlatformWindows.FsAccess(const APath: string; AMode: Int32): Int32;
+function _Plat_FsAccess(const APath: string; AMode: Int32): Int32;
 var
   Attrs: UInt32;
   IsDir: Boolean;
@@ -1762,7 +1967,7 @@ end;
 
 { Through a handle with only FILE_WRITE_ATTRIBUTES, which a read-only file
   grants, and backup semantics, which opens a directory. }
-function TRtlPlatformWindows.FsSetModified(const APath: string;
+function _Plat_FsSetModified(const APath: string;
   ASec, ANSec: Int64): Int32;
 var
   H: Pointer;
@@ -1784,7 +1989,7 @@ end;
 { A console answers GetConsoleMode; a pipe or file does not.  ANSI escape
   processing is turned on for it (Windows 10 and later), so colours written
   as escape sequences show. }
-function TRtlPlatformWindows.IsTerminal(AFd: Int32): Boolean;
+function _Plat_IsTerminal(AFd: Int32): Boolean;
 var
   H: Pointer;
   Mode: UInt32;
@@ -1800,7 +2005,7 @@ begin
   Result := True;
 end;
 
-function TRtlPlatformWindows.FsIsHidden(const APath: string): Boolean;
+function _Plat_FsIsHidden(const APath: string): Boolean;
 var
   Attrs: UInt32;
 begin
@@ -1813,7 +2018,7 @@ end;
   has one: elsewhere (a removable or network drive, a UNC path) the shell
   would delete the file for good instead, so it is refused and the file is
   left alone.  APath is absolute; '/' is taken for '\'. }
-function TRtlPlatformWindows.FsMoveToTrash(const APath: string): Int32;
+function _Plat_FsMoveToTrash(const APath: string): Int32;
 var
   W, From, H: Pointer;
   N, I: Int32;
@@ -1876,7 +2081,7 @@ end;
 { Date/Time                                                            }
 { ================================================================== }
 
-function TRtlPlatformWindows.TimeNow: Int64;
+function _Plat_TimeNow: Int64;
 var
   FT: Int64;
 begin
@@ -1886,7 +2091,7 @@ begin
 end;
 
 { Seconds east of UTC now: the bias Windows reports is minutes west. }
-function TRtlPlatformWindows.TimeLocalOffsetSecs: Int32;
+function _Plat_TimeLocalOffsetSecs: Int32;
 var
   Info: array[0..TZI_SIZE - 1] of Byte;
   Zone: UInt32;
@@ -1901,7 +2106,7 @@ begin
   Result := -Bias * 60;
 end;
 
-procedure TRtlPlatformWindows.TimeSplit(Nanos: Int64; out Year, Month, Day, Hour, Min, Sec, NSec: Int32);
+procedure _Plat_TimeSplit(Nanos: Int64; out Year, Month, Day, Hour, Min, Sec, NSec: Int32);
 var
   WholeSec, NanoPart, Days, Secs, Y, M, D: Int64;
 begin
@@ -1929,7 +2134,7 @@ begin
   NSec := Int32(NanoPart);
 end;
 
-function TRtlPlatformWindows.TimeJoin(Year, Month, Day, Hour, Min, Sec, NSec: Int32): Int64;
+function _Plat_TimeJoin(Year, Month, Day, Hour, Min, Sec, NSec: Int32): Int64;
 var
   Epoch: Int64;
 begin
@@ -1938,7 +2143,7 @@ begin
   Result := Epoch * NS_PER_SEC + Int64(NSec);
 end;
 
-function TRtlPlatformWindows.TimeIsLeapYear(Year: Int32): Int32;
+function _Plat_TimeIsLeapYear(Year: Int32): Int32;
 begin
   if (Year mod 4 = 0) and ((Year mod 100 <> 0) or (Year mod 400 = 0)) then
     Result := 1
@@ -1946,11 +2151,11 @@ begin
     Result := 0;
 end;
 
-function TRtlPlatformWindows.TimeDaysInMonth(Year, Month: Int32): Int32;
+function _Plat_TimeDaysInMonth(Year, Month: Int32): Int32;
 const
   Days: array[1..12] of Int32 = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31);
 begin
-  if (Month = 2) and (Self.TimeIsLeapYear(Year) = 1) then
+  if (Month = 2) and (_Plat_TimeIsLeapYear(Year) = 1) then
     Result := 29
   else
     Result := Days[Month];
@@ -1960,7 +2165,7 @@ end;
 { Process management                                                   }
 { ================================================================== }
 
-function TRtlPlatformWindows.ProcessCreate: Pointer;
+function _Plat_ProcessCreate: Pointer;
 var
   P: PWinProcess;
   B: PChar;
@@ -1975,12 +2180,12 @@ begin
   Result := P;
 end;
 
-procedure TRtlPlatformWindows.ProcessSetExe(Proc: Pointer; ExeStr: Pointer);
+procedure _Plat_ProcessSetExe(Proc: Pointer; ExeStr: Pointer);
 begin
   PWinProcess(Proc)^.Exe := StrOfData(ExeStr);
 end;
 
-procedure TRtlPlatformWindows.ProcessAddArg(Proc: Pointer; ArgStr: Pointer);
+procedure _Plat_ProcessAddArg(Proc: Pointer; ArgStr: Pointer);
 var
   P: PWinProcess;
 begin
@@ -1992,7 +2197,7 @@ end;
   line, which includes trying it with .exe appended.  Its standard output
   and error both go into one pipe; it shares this program's standard input.
   A program that cannot be started exits with 127, as from execvp. }
-procedure TRtlPlatformWindows.ProcessExecute(Proc: Pointer);
+procedure _Plat_ProcessExecute(Proc: Pointer);
 var
   P: PWinProcess;
   Security: array[0..SA_SIZE - 1] of Byte;
@@ -2024,7 +2229,7 @@ begin
   P^.Waited := 0;
 end;
 
-function TRtlPlatformWindows.ProcessRunning(Proc: Pointer): Int32;
+function _Plat_ProcessRunning(Proc: Pointer): Int32;
 var
   P: PWinProcess;
 begin
@@ -2039,7 +2244,7 @@ begin
 end;
 
 { The next piece of the child's output, or '' once it is all read. }
-function TRtlPlatformWindows.ProcessReadOutput(Proc: Pointer): Pointer;
+function _Plat_ProcessReadOutput(Proc: Pointer): Pointer;
 var
   P: PWinProcess;
   Buf: array[0..4095] of Byte;
@@ -2064,7 +2269,7 @@ begin
   Result := R;
 end;
 
-procedure TRtlPlatformWindows.ProcessWaitOnExit(Proc: Pointer);
+procedure _Plat_ProcessWaitOnExit(Proc: Pointer);
 var
   P: PWinProcess;
 begin
@@ -2078,12 +2283,12 @@ end;
 
 { A child ended by an exception reports its code, 0xC0000005 for an access
   violation (design decision D7). }
-function TRtlPlatformWindows.ProcessExitCode(Proc: Pointer): Int32;
+function _Plat_ProcessExitCode(Proc: Pointer): Int32;
 begin
   Result := PWinProcess(Proc)^.ExitCode;
 end;
 
-procedure TRtlPlatformWindows.ProcessFree(Proc: Pointer);
+procedure _Plat_ProcessFree(Proc: Pointer);
 var
   P: PWinProcess;
 begin
@@ -2239,7 +2444,7 @@ end;
   a child started at the same time on another thread inherits none of
   them: a stdin write end leaked into another child would keep this one
   from ever seeing the end of its input. }
-function TRtlPlatformWindows.ProcSpawn(const AExe, AArgs, AEnv, ACwd: string;
+function _Plat_ProcSpawn(const AExe, AArgs, AEnv, ACwd: string;
   AUseEnv: Int32; AFds, AChild: Pointer): Int32;
 var
   Security: array[0..SA_SIZE - 1] of Byte;
@@ -2256,7 +2461,7 @@ var
   Flags: UInt32;
   Ok: Int32;
 begin
-  if (Length(ACwd) > 0) and not Self.DirectoryExists(ACwd) then
+  if (Length(ACwd) > 0) and not _Plat_DirectoryExists(ACwd) then
     Exit(SPAWN_ENOENT);
   Exe := AExe;
   if AUseEnv <> 0 then
@@ -2371,7 +2576,7 @@ begin
   end;
 end;
 
-function TRtlPlatformWindows.ProcWait(AChild: Int64; ABlock: Int32;
+function _Plat_ProcWait(AChild: Int64; ABlock: Int32;
   AExitCode: Pointer): Int32;
 var
   Wait, R: UInt32;
@@ -2388,7 +2593,7 @@ begin
   Result := 1;
 end;
 
-function TRtlPlatformWindows.ProcSignal(AChild: Int64; AForce: Int32): Int32;
+function _Plat_ProcSignal(AChild: Int64; AForce: Int32): Int32;
 var
   Code: UInt32;
 begin
@@ -2401,12 +2606,12 @@ begin
     Result := -1;
 end;
 
-function TRtlPlatformWindows.ProcPid(AChild: Int64): Int32;
+function _Plat_ProcPid(AChild: Int64): Int32;
 begin
   Result := Int32(W32GetProcessId(Pointer(AChild)));
 end;
 
-procedure TRtlPlatformWindows.ProcRelease(AChild: Int64);
+procedure _Plat_ProcRelease(AChild: Int64);
 begin
   if AChild <> 0 then
     W32CloseHandle(Pointer(AChild));
@@ -2417,7 +2622,7 @@ end;
   thread sleeps between rounds, 1 ms at first and at most 16 ms.  A pipe
   whose writer has gone fails the peek, and counts as ready: its read
   gives the end of the data. }
-function TRtlPlatformWindows.ProcPollRead(AFds: Pointer; ACount,
+function _Plat_ProcPollRead(AFds: Pointer; ACount,
   ATimeoutMs: Int32; AReady: Pointer): Int32;
 var
   Deadline, Now: Int64;
@@ -2468,12 +2673,395 @@ end;
 { Flat functions                                                       }
 { ================================================================== }
 
+
+{ Thin vtable forwarders for callers that instantiate TRtlPlatformWindows explicitly }
+
+function TRtlPlatformWindows.FileExists(const APath: string): Boolean;
+begin
+  Result := _Plat_FileExists(APath);
+end;
+
+procedure TRtlPlatformWindows.DeleteFile(const APath: string);
+begin
+  _Plat_DeleteFile(APath);
+end;
+
+function TRtlPlatformWindows.RenameFile(const AOldPath, ANewPath: string): Boolean;
+begin
+  Result := _Plat_RenameFile(AOldPath, ANewPath);
+end;
+
+function TRtlPlatformWindows.ReadFile(const APath: string): string;
+begin
+  Result := _Plat_ReadFile(APath);
+end;
+
+function TRtlPlatformWindows.WriteFile(const APath, AContent: string): Int32;
+begin
+  Result := _Plat_WriteFile(APath, AContent);
+end;
+
+function TRtlPlatformWindows.AppendFile(const APath, AContent: string): Int32;
+begin
+  Result := _Plat_AppendFile(APath, AContent);
+end;
+
+function TRtlPlatformWindows.FileAge(const APath: string): Int64;
+begin
+  Result := _Plat_FileAge(APath);
+end;
+
+function TRtlPlatformWindows.DirectoryExists(const APath: string): Boolean;
+begin
+  Result := _Plat_DirectoryExists(APath);
+end;
+
+function TRtlPlatformWindows.PathKind(const APath: string; AFollowLinks: Boolean): Int32;
+begin
+  Result := _Plat_PathKind(APath, AFollowLinks);
+end;
+
+function TRtlPlatformWindows.ForceDirectories(const APath: string): Boolean;
+begin
+  Result := _Plat_ForceDirectories(APath);
+end;
+
+function TRtlPlatformWindows.RemoveDir(const APath: string): Boolean;
+begin
+  Result := _Plat_RemoveDir(APath);
+end;
+
+function TRtlPlatformWindows.GetCurrentDir: string;
+begin
+  Result := _Plat_GetCurrentDir();
+end;
+
+function TRtlPlatformWindows.SetCurrentDir(const APath: string): Boolean;
+begin
+  Result := _Plat_SetCurrentDir(APath);
+end;
+
+function TRtlPlatformWindows.ListDir(const APath: string): string;
+begin
+  Result := _Plat_ListDir(APath);
+end;
+
+function TRtlPlatformWindows.GetTempDir: string;
+begin
+  Result := _Plat_GetTempDir();
+end;
+
+function TRtlPlatformWindows.GetTempFileName(const ADir, APrefix: string): string;
+begin
+  Result := _Plat_GetTempFileName(ADir, APrefix);
+end;
+
+function TRtlPlatformWindows.GetProcessID: Int32;
+begin
+  Result := _Plat_GetProcessID();
+end;
+
+function TRtlPlatformWindows.ReadLink(const APath: string): string;
+begin
+  Result := _Plat_ReadLink(APath);
+end;
+
+function TRtlPlatformWindows.MakeExecutable(const APath: string): Boolean;
+begin
+  Result := _Plat_MakeExecutable(APath);
+end;
+
+function TRtlPlatformWindows.RandomBytes(ABuf: Pointer; ACount: Int): Boolean;
+begin
+  Result := _Plat_RandomBytes(ABuf, ACount);
+end;
+
+function TRtlPlatformWindows.GetEnvVar(const AName: string): string;
+begin
+  Result := _Plat_GetEnvVar(AName);
+end;
+
+procedure TRtlPlatformWindows.Sleep(AMilliseconds: Int32);
+begin
+  _Plat_Sleep(AMilliseconds);
+end;
+
+procedure TRtlPlatformWindows.Halt(AExitCode: Int32);
+begin
+  _Plat_Halt(AExitCode);
+end;
+
+function TRtlPlatformWindows.Exec(const ACmd: string): Int32;
+begin
+  Result := _Plat_Exec(ACmd);
+end;
+
+function TRtlPlatformWindows.ParamCount: Int32;
+begin
+  Result := _Plat_ParamCount();
+end;
+
+function TRtlPlatformWindows.ParamStr(AIndex: Int32): string;
+begin
+  Result := _Plat_ParamStr(AIndex);
+end;
+
+procedure TRtlPlatformWindows.SysWriteStr(Fd: Int32; S: Pointer);
+begin
+  _Plat_SysWriteStr(Fd, S);
+end;
+
+procedure TRtlPlatformWindows.SysWriteInt(Fd: Int32; N: Int32);
+begin
+  _Plat_SysWriteInt(Fd, N);
+end;
+
+procedure TRtlPlatformWindows.SysWriteInt64(Fd: Int32; N: Int64);
+begin
+  _Plat_SysWriteInt64(Fd, N);
+end;
+
+procedure TRtlPlatformWindows.SysWriteUInt64(Fd: Int32; N: UInt64);
+begin
+  _Plat_SysWriteUInt64(Fd, N);
+end;
+
+procedure TRtlPlatformWindows.SysWriteDouble(Fd: Int32; V: Float64);
+begin
+  _Plat_SysWriteDouble(Fd, V);
+end;
+
+procedure TRtlPlatformWindows.SysWriteSingle(Fd: Int32; V: Float32);
+begin
+  _Plat_SysWriteSingle(Fd, V);
+end;
+
+procedure TRtlPlatformWindows.SysWriteBool(Fd: Int32; B: Boolean);
+begin
+  _Plat_SysWriteBool(Fd, B);
+end;
+
+procedure TRtlPlatformWindows.SysWriteNewline(Fd: Int32);
+begin
+  _Plat_SysWriteNewline(Fd);
+end;
+
+function TRtlPlatformWindows.FdOpenRead(Path: Pointer): Int32;
+begin
+  Result := _Plat_FdOpenRead(Path);
+end;
+
+function TRtlPlatformWindows.FdOpenWrite(Path: Pointer): Int32;
+begin
+  Result := _Plat_FdOpenWrite(Path);
+end;
+
+function TRtlPlatformWindows.FdOpenAppend(Path: Pointer): Int32;
+begin
+  Result := _Plat_FdOpenAppend(Path);
+end;
+
+function TRtlPlatformWindows.FdRead(Fd: Int32; Buf: Pointer; Count: Int): Int;
+begin
+  Result := _Plat_FdRead(Fd, Buf, Count);
+end;
+
+function TRtlPlatformWindows.FdWrite(Fd: Int32; Buf: Pointer; Count: Int): Int;
+begin
+  Result := _Plat_FdWrite(Fd, Buf, Count);
+end;
+
+function TRtlPlatformWindows.FdSeek(Fd: Int32; Offset: Int64; Origin: Int32): Int64;
+begin
+  Result := _Plat_FdSeek(Fd, Offset, Origin);
+end;
+
+function TRtlPlatformWindows.FdSize(Fd: Int32): Int64;
+begin
+  Result := _Plat_FdSize(Fd);
+end;
+
+procedure TRtlPlatformWindows.FdClose(Fd: Int32);
+begin
+  _Plat_FdClose(Fd);
+end;
+
+function TRtlPlatformWindows.FsClose(Fd: Int32): Int32;
+begin
+  Result := _Plat_FsClose(Fd);
+end;
+
+function TRtlPlatformWindows.FsUnlink(const APath: string): Int32;
+begin
+  Result := _Plat_FsUnlink(APath);
+end;
+
+function TRtlPlatformWindows.FsRmdir(const APath: string): Int32;
+begin
+  Result := _Plat_FsRmdir(APath);
+end;
+
+function TRtlPlatformWindows.FsMkdir(const APath: string; AMode: Int32): Int32;
+begin
+  Result := _Plat_FsMkdir(APath, AMode);
+end;
+
+function TRtlPlatformWindows.FsRename(const AOldPath, ANewPath: string): Int32;
+begin
+  Result := _Plat_FsRename(AOldPath, ANewPath);
+end;
+
+function TRtlPlatformWindows.FsChmod(const APath: string; AMode: Int32): Int32;
+begin
+  Result := _Plat_FsChmod(APath, AMode);
+end;
+
+function TRtlPlatformWindows.FsSymlink(const ATarget, ALinkPath: string): Int32;
+begin
+  Result := _Plat_FsSymlink(ATarget, ALinkPath);
+end;
+
+function TRtlPlatformWindows.FsReadlink(const APath: string; ABuf: Pointer; ASize: Int64): Int64;
+begin
+  Result := _Plat_FsReadlink(APath, ABuf, ASize);
+end;
+
+function TRtlPlatformWindows.FsAccess(const APath: string; AMode: Int32): Int32;
+begin
+  Result := _Plat_FsAccess(APath, AMode);
+end;
+
+function TRtlPlatformWindows.FsSetModified(const APath: string; ASec, ANSec: Int64): Int32;
+begin
+  Result := _Plat_FsSetModified(APath, ASec, ANSec);
+end;
+
+function TRtlPlatformWindows.FsIsHidden(const APath: string): Boolean;
+begin
+  Result := _Plat_FsIsHidden(APath);
+end;
+
+function TRtlPlatformWindows.FsMoveToTrash(const APath: string): Int32;
+begin
+  Result := _Plat_FsMoveToTrash(APath);
+end;
+
+function TRtlPlatformWindows.IsTerminal(AFd: Int32): Boolean;
+begin
+  Result := _Plat_IsTerminal(AFd);
+end;
+
+function TRtlPlatformWindows.TimeNow: Int64;
+begin
+  Result := _Plat_TimeNow();
+end;
+
+function TRtlPlatformWindows.TimeLocalOffsetSecs: Int32;
+begin
+  Result := _Plat_TimeLocalOffsetSecs();
+end;
+
+procedure TRtlPlatformWindows.TimeSplit(Nanos: Int64; out Year, Month, Day, Hour, Min, Sec, NSec: Int32);
+begin
+  _Plat_TimeSplit(Nanos, Year, Month, Day, Hour, Min, Sec, NSec);
+end;
+
+function TRtlPlatformWindows.TimeJoin(Year, Month, Day, Hour, Min, Sec, NSec: Int32): Int64;
+begin
+  Result := _Plat_TimeJoin(Year, Month, Day, Hour, Min, Sec, NSec);
+end;
+
+function TRtlPlatformWindows.TimeIsLeapYear(Year: Int32): Int32;
+begin
+  Result := _Plat_TimeIsLeapYear(Year);
+end;
+
+function TRtlPlatformWindows.TimeDaysInMonth(Year, Month: Int32): Int32;
+begin
+  Result := _Plat_TimeDaysInMonth(Year, Month);
+end;
+
+function TRtlPlatformWindows.ProcessCreate: Pointer;
+begin
+  Result := _Plat_ProcessCreate();
+end;
+
+procedure TRtlPlatformWindows.ProcessSetExe(Proc: Pointer; ExeStr: Pointer);
+begin
+  _Plat_ProcessSetExe(Proc, ExeStr);
+end;
+
+procedure TRtlPlatformWindows.ProcessAddArg(Proc: Pointer; ArgStr: Pointer);
+begin
+  _Plat_ProcessAddArg(Proc, ArgStr);
+end;
+
+procedure TRtlPlatformWindows.ProcessExecute(Proc: Pointer);
+begin
+  _Plat_ProcessExecute(Proc);
+end;
+
+function TRtlPlatformWindows.ProcessRunning(Proc: Pointer): Int32;
+begin
+  Result := _Plat_ProcessRunning(Proc);
+end;
+
+function TRtlPlatformWindows.ProcessReadOutput(Proc: Pointer): Pointer;
+begin
+  Result := _Plat_ProcessReadOutput(Proc);
+end;
+
+procedure TRtlPlatformWindows.ProcessWaitOnExit(Proc: Pointer);
+begin
+  _Plat_ProcessWaitOnExit(Proc);
+end;
+
+function TRtlPlatformWindows.ProcessExitCode(Proc: Pointer): Int32;
+begin
+  Result := _Plat_ProcessExitCode(Proc);
+end;
+
+procedure TRtlPlatformWindows.ProcessFree(Proc: Pointer);
+begin
+  _Plat_ProcessFree(Proc);
+end;
+
+function TRtlPlatformWindows.ProcSpawn(const AExe, AArgs, AEnv, ACwd: string; AUseEnv: Int32; AFds, AChild: Pointer): Int32;
+begin
+  Result := _Plat_ProcSpawn(AExe, AArgs, AEnv, ACwd, AUseEnv, AFds, AChild);
+end;
+
+function TRtlPlatformWindows.ProcWait(AChild: Int64; ABlock: Int32; AExitCode: Pointer): Int32;
+begin
+  Result := _Plat_ProcWait(AChild, ABlock, AExitCode);
+end;
+
+function TRtlPlatformWindows.ProcSignal(AChild: Int64; AForce: Int32): Int32;
+begin
+  Result := _Plat_ProcSignal(AChild, AForce);
+end;
+
+function TRtlPlatformWindows.ProcPid(AChild: Int64): Int32;
+begin
+  Result := _Plat_ProcPid(AChild);
+end;
+
+procedure TRtlPlatformWindows.ProcRelease(AChild: Int64);
+begin
+  _Plat_ProcRelease(AChild);
+end;
+
+function TRtlPlatformWindows.ProcPollRead(AFds: Pointer; ACount, ATimeoutMs: Int32; AReady: Pointer): Int32;
+begin
+  Result := _Plat_ProcPollRead(AFds, ACount, ATimeoutMs, AReady);
+end;
+
 procedure _SetArgs(Argc: Int32; Argv: Pointer);
 begin
   GArgC := Argc;
   GArgV := Argv;
-  if GRtlPlatform = nil then
-    GRtlPlatform := TRtlPlatformWindows.Create();
+  if Argv <> nil then
+    GArgsReady := True;
 end;
 
 { A NUL-terminated copy of S that lives as long as the process. }

@@ -4,6 +4,7 @@
   SPDX-License-Identifier: Apache-2.0 WITH Swift-exception
   Licensed under the Apache License v2.0 with Runtime Library Exception.
   See LICENSE file in the project root for full license terms.
+  Modified 2026: Added repeatable Win32 PE resource lists, RTLLibDir, and sibling tool helpers.
 }
 
 unit blaise.codegen.driver;
@@ -111,6 +112,9 @@ type
                                    Empty = $BLAISE_RTL_CACHE, else beside the
                                    binary when writable, else the per-user
                                    cache (uToolchain.ChooseRTLCacheRoot) }
+    RTLLibDir: string;           { --rtl-lib DIR (or rtl-lib= in blaise.cfg):
+                                   precompiled .a archive dir for source-free
+                                   builds (librtl.a, librtl_start*.a) }
     LinkMode: TLinkMode;         { requested link mode: lmAuto (default) decides
                                    at link time; lmStatic = --static forces the
                                    freestanding, libc-free ELF (the kernel leaf
@@ -129,14 +133,20 @@ type
                                    to its SONAME (GH #188).  Prepended ahead of
                                    the default system lib dirs.  nil = none.
                                    Owned; released with the opts object. }
-    UserLinkLibs: TStringList;   { the subset of LinkLibs that USER code bound
-                                   (external 'lib' in the program / non-RTL
-                                   units, plus backend-demanded libs).  Libs
-                                   bound by runtime.*/rtl.* units are excluded:
-                                   the freestanding kernel leaf replaces those,
-                                   so they must not force a dynamic link under
-                                   lmAuto.  nil = none.  Owned; ARC-released
-                                   with the opts object. }
+    UserLinkLibs: TStringList;
+    Strip: Boolean;              { --strip: omit ELF .symtab/.strtab }
+    MinimalStartup: Boolean;     { --minimal-startup: omit Windows VEH/console startup }
+    GuiSubsystem: Boolean;       { --gui: Windows PE GUI subsystem (no console) }
+    ManifestFile: string;        { --manifest <file>: custom Win32 XML manifest }
+    IconFile: string;            { --icon <file.ico>: Win32 .rsrc application icon }
+    ResFiles: TStringList;       { --res <file.res>: Win32 compiled resources (repeatable) }
+    RcFiles: TStringList;        { --rc <file.rc>: Win32 .rc compiled via rcc.exe (repeatable) }
+    NoIcf: Boolean;              { --no-icf: disable Safe ICF in PE/ELF linkers }
+    OptLevel: Int;               { 0=-O0, 1=-O1, 2=-O2, 3=-O3, 4=-Os, 5=-Oz }
+    OptExplicit: Boolean;        { True when -O0..-Oz was passed explicitly }
+    SharedLib: Boolean;          { --shared: emit Windows .dll shared library }
+    StaticLibs: TStringList;     { --lib <.a>: static archives passed to linker }
+    DebugPdb: Boolean;           { --debug-pdb: emit Win64 CodeView RSDS + minimal .pdb }
   end;
 
   TBackendDriver = class
@@ -301,7 +311,8 @@ function RunProcess(const AExe: string; AArgs: TStringList;
   swapped.  Exposed for unit testing; EnsureRTLObjects drives it off
   AOpts.Static and AOpts.Target.OS.  Caller owns and frees the result. }
 function BuildRTLUnitList(AStatic: Boolean;
-  AOS: TTargetOS; ACPU: TTargetCPU = cpuX86_64): TStringList;
+  AOS: TTargetOS; ACPU: TTargetCPU = cpuX86_64;
+  AMinimalStartup: Boolean = False): TStringList;
 
 { The RTL object-cache directory for a target: <bindir>/rtl/<target>-<key>.
 
@@ -384,13 +395,15 @@ function ParseBackendName(const AName: string; out AKind: TBackendKind): Boolean
 function PickTopDriver(ABackend: TBackendKind;
   AEmitAsm: Boolean): TBackendDriver;
 
+function FindSiblingTool(const AToolName: string): string;
+
 implementation
 
 uses
   SysUtils,
   Process,
   blaise.elfreader,
-  blaise.machoreader,
+  {$IFNDEF WIN64_ONLY}blaise.machoreader,{$ENDIF}
   uStrCompat,
   uToolchain,
   uUnitInterfaceIO;   { EffectiveCompilerId / ContentHashFnv1a64 — RTL cache key }
@@ -517,9 +530,12 @@ var
   I:     Int;
   Sym:   TRdSymbol;
   Bytes: string;
+  {$IFNDEF WIN64_ONLY}
   Mo:    TMachOFile;
   MoSym: TMoSymbol;
+  {$ENDIF}
 begin
+  {$IFNDEF WIN64_ONLY}
   { A Mach-O object (macOS targets): the ELF reader rejected it, so no RTL
     object was ever recognised as already provided and a program that
     compiled an RTL unit itself linked it twice -- harmless for the weak RTL
@@ -549,6 +565,7 @@ begin
     end;
     Exit;
   end;
+  {$ENDIF}
   Obj := nil;
   try
     try
@@ -686,7 +703,7 @@ const
   this unit's list-building cannot drift apart (they did, on macOS only). }
 
 function BuildRTLUnitList(AStatic: Boolean; AOS: TTargetOS;
-  ACPU: TTargetCPU): TStringList;
+  ACPU: TTargetCPU; AMinimalStartup: Boolean): TStringList;
 var
   I: Int;
   OS: string;
@@ -709,6 +726,8 @@ begin
     begin
       if AOS = osMacOS then
         { omitted — see the LC_MAIN note above }
+      else if (AOS = osWindows) and AMinimalStartup then
+        Result.Add('runtime.start.minimal.windows')
       else if AStatic then
         Result.Add('runtime.start.static.' + OS)
       else
@@ -771,6 +790,7 @@ function TBackendDriver.EnsureRTLObjects(AOpts: TBackendOpts;
   AAlreadyProvided, AObjPaths: TStringList): string;
 var
   SrcDir, CacheDir, BuildDir, BlaiseBin: string;
+  LibDir, CandLib, RtlAr: string;
   CacheRoot, CacheEnv: string;
   SrcFile, ObjFile, TmpObj: string;
   I, J, ExitCode: Int;
@@ -781,13 +801,6 @@ var
   Redundant: Boolean;
 begin
   Result := '';
-  { Collect every symbol the caller's own objects already DEFINE (the program's
-    prebuilt/incremental deps).  An RTL unit the program compiled itself (e.g.
-    `uses classes` pulls runtime.arc) is already on the link line; supplying our
-    copy too would double-define it.  Match by symbol rather than by filename so
-    a same-named-but-different object (e.g. a stale mangled cache entry) does NOT
-    suppress the real provider — this mirrors the old archive's member
-    selection. }
   ProvidedSyms := TStringList.Create();
   ProvidedSyms.CaseSensitive := True;
   ProvidedSyms.Sorted := True;
@@ -809,9 +822,52 @@ begin
     if SrcDir = '' then
       SrcDir := ExpandFileName(RTLSourceDir());
   end;
+
+  { Precompiled RTL .a archives: used when --rtl-lib is specified, or as
+    source-free fallback when SrcDir does not exist. }
+  LibDir := '';
+  if AOpts.RTLLibDir <> '' then
+    LibDir := ExpandFileName(AOpts.RTLLibDir)
+  else
+  begin
+    LibDir := GetEnvironmentVariable('BLAISE_RTL_LIB');
+    if LibDir <> '' then
+      LibDir := ExpandFileName(LibDir)
+    else if not DirectoryExists(SrcDir) then
+    begin
+      CandLib := ExpandFileName(IncludeTrailingPathDelimiter(CompilerBinDir()) + '..\lib');
+      if FileExists(IncludeTrailingPathDelimiter(CandLib) + 'librtl.a') then
+        LibDir := CandLib
+      else
+      begin
+        CandLib := ExpandFileName(IncludeTrailingPathDelimiter(CompilerBinDir()) + 'lib');
+        if FileExists(IncludeTrailingPathDelimiter(CandLib) + 'librtl.a') then
+          LibDir := CandLib;
+      end;
+    end;
+  end;
+
+  if ((AOpts.RTLLibDir <> '') or (not DirectoryExists(SrcDir))) and (LibDir <> '') then
+  begin
+    RtlAr := IncludeTrailingPathDelimiter(LibDir) + 'librtl.a';
+    if FileExists(RtlAr) then
+    begin
+      if AIncludeStartup then
+      begin
+        if (AOpts.Target.OS = osWindows) and AOpts.MinimalStartup and
+           FileExists(IncludeTrailingPathDelimiter(LibDir) + 'librtl_start_min.a') then
+          AObjPaths.Add(IncludeTrailingPathDelimiter(LibDir) + 'librtl_start_min.a')
+        else if FileExists(IncludeTrailingPathDelimiter(LibDir) + 'librtl_start.a') then
+          AObjPaths.Add(IncludeTrailingPathDelimiter(LibDir) + 'librtl_start.a');
+      end;
+      AObjPaths.Add(RtlAr);
+      Exit('');
+    end;
+  end;
+
   if not DirectoryExists(SrcDir) then
     Exit('RTL source directory not found (' + SrcDir +
-      '); pass --rtl-src DIR or set $BLAISE_RTL_SRC to compiler/src/main/pascal');
+      ') and precompiled librtl.a not found; pass --rtl-src DIR or --rtl-lib DIR');
 
   { Object cache lives beside the compiler binary so repeated program builds
     reuse it (compiler/target/rtl/).  The shared cache is read for reuse and is
@@ -841,7 +897,7 @@ begin
   { The cache is SOURCE-KEYED too (RTLSourceKey): an object set is only ever
     served to a build against the very sources it was compiled from. }
   Units := BuildRTLUnitList(AStaticLink and AIncludeStartup,
-    AOpts.Target.OS, AOpts.Target.CPU);
+    AOpts.Target.OS, AOpts.Target.CPU, AOpts.MinimalStartup);
   { Where the objects are cached: --rtl-cache / rtl-cache= (AOpts.RTLCacheDir),
     then $BLAISE_RTL_CACHE, then beside the binary when that is writable, then
     the per-user cache -- so a root-owned install still compiles (GH #251). }
@@ -917,7 +973,8 @@ begin
     { runtime.start.<os> defines the bare _start entry — include it only for
       the native internal linker (Blaise owns the entry); the cc link line
       gets _start from crt1 and must omit it to avoid a multiple-definition. }
-    if SameText(Units.Strings[I], 'runtime.start.' + RTLOSSuffix(AOpts.Target.OS))
+    if (SameText(Units.Strings[I], 'runtime.start.' + RTLOSSuffix(AOpts.Target.OS)) or
+        SameText(Units.Strings[I], 'runtime.start.minimal.windows'))
       and (not AIncludeStartup) then
       Continue;
     { Skip this RTL object if EVERY symbol it defines is already defined by the
@@ -1077,6 +1134,15 @@ begin
   finally
     Proc.Free();
   end;
+end;
+
+function FindSiblingTool(const AToolName: string): string;
+var
+  Cand: string;
+begin
+  Cand := IncludeTrailingPathDelimiter(CompilerBinDir()) + AToolName;
+  if FileExists(Cand) then Exit(Cand);
+  Result := '';
 end;
 
 procedure RegisterDriver(ADriver: TBackendDriver);

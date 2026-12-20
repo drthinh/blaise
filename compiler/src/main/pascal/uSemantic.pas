@@ -1732,6 +1732,8 @@ var
   { Warnings are collected (GetWarnings) but not written to stderr: the
     driver reports them itself (--diagnostics=json). }
   GQuietWarnings: Boolean;
+  { True when -Oz (OptLevel=5) is active: tighten inlining threshold for size. }
+  GOptimizeForSize: Boolean;
 
 implementation
 
@@ -15327,15 +15329,18 @@ begin
 end;
 
 function TSemanticAnalyser.IsInlineEligible(ADecl: TMethodDecl): Boolean;
-const
-  MAX_STMTS = 24;
 var
+  MaxStmts: Int;
   I:   Int;
   Par: TMethodParam;
   K:   TTypeKind;
   Cnt: Int;
 begin
   Result := False;
+  if GOptimizeForSize then
+    MaxStmts := 4
+  else
+    MaxStmts := 32;
   if ADecl = nil then Exit;
   if ADecl.IsExternal then Exit;
   if ADecl.Body = nil then Exit;
@@ -15378,7 +15383,7 @@ begin
   for I := 0 to ADecl.Body.Stmts.Count - 1 do
   begin
     if StmtRejectsInline(TASTStmt(ADecl.Body.Stmts.Items[I]), ADecl, Cnt) then Exit;
-    if Cnt > MAX_STMTS then Exit;
+    if Cnt > MaxStmts then Exit;
   end;
 
   Result := True;
@@ -15393,6 +15398,10 @@ begin
   begin
     ADecl := TMethodDecl(ABlock.ProcDecls.Items[I]);
     ADecl.IsInlineCandidate := IsInlineEligible(ADecl);
+    if ADecl.IsInlineCandidate and (not ADecl.IsImplOnly) then
+      ADecl.IsCrossUnitInlineSafe := IsCrossUnitInlineSafeDecl(ADecl)
+    else
+      ADecl.IsCrossUnitInlineSafe := False;
   end;
 end;
 

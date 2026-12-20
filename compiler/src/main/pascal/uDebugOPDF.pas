@@ -96,9 +96,9 @@ type
     procedure EmitAllTypes;
     procedure EmitGlobalVars;
     procedure EmitFunctionScopes;
-    function ClassOwnerUnit(const AClassName: string): string;
-    function MangledClassSym(const AClassName: string): string;
-    function MethodOwnerSym(const AClassName: string): string;
+    function ClassOwnerUnit(AType: TRecordTypeDesc): string;
+    function MangledClassSym(AType: TRecordTypeDesc): string;
+    function MethodOwnerSym(AType: TRecordTypeDesc): string;
     procedure EmitFactsTypes;
     procedure EmitFunctionScopesFromFacts;
     procedure EmitFactParameter(AVar: TDbgVar; var ADeclIdx: Int);
@@ -164,6 +164,11 @@ const
   RHK_DYNARRAY_RELEASE = 1;
   RHK_RAISE            = 2;
   RHK_RUNTIME_ERROR    = 3;
+  RHK_LEAK_ENABLED     = 4;
+  RHK_LEAK_COUNT       = 5;
+  RHK_LEAK_TABLE       = 6;
+  RHK_ARENA_REGISTRY   = 7;
+  RHK_LARGE_MAPPED     = 8;
 
   SK_INTEGER = 0;
   SK_BOOLEAN = 1;
@@ -347,7 +352,7 @@ end;
 procedure TOPDFEmitter.EmitNameData(const AStr: string);
 begin
   if Length(AStr) > 0 then
-    L('    .ascii "' + AStr + '"');
+    L('    .ascii "' + EscapeAsciiStr(AStr) + '"');
 end;
 
 procedure TOPDFEmitter.EmitStrField(const AStr: string);
@@ -593,25 +598,21 @@ begin
   EmitProperties(AType);
 end;
 
-function TOPDFEmitter.ClassOwnerUnit(const AClassName: string): string;
-var
-  Sym: TSymbol;
+function TOPDFEmitter.ClassOwnerUnit(AType: TRecordTypeDesc): string;
 begin
-  { The unit whose prefix the backend puts on AClassName's symbols, or '' when
+  { The unit whose prefix the backend puts on AType's symbols, or '' when
     they are bare.  Generic instances are ALWAYS bare: the same instance is
     materialised (weak) by every compilation that touches it, so its symbols
-    are unit-independent -- TX86_64Backend.ClassSymName, TArm64Backend.ClassSym
-    and PropAccessorSym.  Its Sym.OwningUnit is merely the unit that first
-    instantiated it (StrUtils for TList<String>), which a dependent unit's
-    section must not name (GH #253).  In WHOLE-PROGRAM mode the program's own
-    classes are bare; in UNIT mode there is no program, so even the unit's own
-    classes carry their unit prefix.  System and the RTL units stay bare. }
+    are unit-independent -- TX86_64Backend.ClassSymOf, TArm64Backend.ClassSym
+    and PropAccessorSym.  Resolve directly from AType.OwningUnit (matching
+    TX86_64Backend.ClassSymOf) instead of ActiveSymTable().Lookup(Name), which
+    would pick a same-named alias unit (e.g. Vcl.Graphics vs gui.graphics).
+    In WHOLE-PROGRAM mode the program's own classes are bare; in UNIT mode
+    there is no program, so even the unit's own classes carry their unit
+    prefix.  System and the RTL units stay bare. }
   Result := '';
-  if Pos('<', AClassName) >= 0 then Exit;
-  if Self.ActiveSymTable() = nil then Exit;
-  Sym := Self.ActiveSymTable().Lookup(AClassName);
-  if Sym = nil then Exit;
-  Result := Sym.OwningUnit;
+  if (AType = nil) or (Pos('<', AType.Name) >= 0) then Exit;
+  Result := AType.OwningUnit;
   if (Result = '') or
      ((FProgram <> nil) and SameText(Result, FProgram.Name)) or
      SameText(Result, 'System') or
@@ -620,35 +621,45 @@ begin
     Result := '';
 end;
 
-function TOPDFEmitter.MangledClassSym(const AClassName: string): string;
+function TOPDFEmitter.MangledClassSym(AType: TRecordTypeDesc): string;
 var
   Owner: string;
 begin
-  { The class part of AClassName's vtable / typeinfo symbol, spelled exactly
+  { The class part of AType's vtable / typeinfo symbol, spelled exactly
     as the backend DEFINES it.  The ISAs differ for a dotted unit: x86-64's
     ClassOwnerPrefix turns the dots into underscores (vtable_My_Unit_TFoo),
     while arm64's ClassPrefixOwner keeps them (vtable_My.Unit_TFoo). }
-  Owner := ClassOwnerUnit(AClassName);
+  if AType = nil then
+  begin
+    Result := '';
+    Exit;
+  end;
+  Owner := ClassOwnerUnit(AType);
   if Owner = '' then
-    Result := CodegenMangle(AClassName)
+    Result := CodegenMangle(AType.Name)
   else if FTargetArch = 4 then
-    Result := CodegenMangle(Owner) + '_' + CodegenMangle(AClassName)
+    Result := CodegenMangle(Owner) + '_' + CodegenMangle(AType.Name)
   else
-    Result := MangleUnitPrefix(Owner) + CodegenMangle(AClassName);
+    Result := MangleUnitPrefix(Owner) + CodegenMangle(AType.Name);
 end;
 
-function TOPDFEmitter.MethodOwnerSym(const AClassName: string): string;
+function TOPDFEmitter.MethodOwnerSym(AType: TRecordTypeDesc): string;
 var
   Owner: string;
 begin
   { The '<Owner>' part of a method symbol '<Owner>_<Method>'.  Method
     definitions take the semantic pass's MangleUnitPrefix on both ISAs, so a
     dotted unit's dots are always underscores here. }
-  Owner := ClassOwnerUnit(AClassName);
+  if AType = nil then
+  begin
+    Result := '';
+    Exit;
+  end;
+  Owner := ClassOwnerUnit(AType);
   if Owner = '' then
-    Result := CodegenMangle(AClassName)
+    Result := CodegenMangle(AType.Name)
   else
-    Result := MangleUnitPrefix(Owner) + CodegenMangle(AClassName);
+    Result := MangleUnitPrefix(Owner) + CodegenMangle(AType.Name);
 end;
 
 procedure TOPDFEmitter.EmitClass(AType: TRecordTypeDesc);
@@ -689,7 +700,7 @@ begin
   L('    .4byte ' + IntToStr(GetOrAllocTypeID(CName)) + '  # TypeID');
   L('    .4byte ' + IntToStr(ParentID) + '  # ParentTypeID');
   if AType.HasVTable() then
-    L('    .quad ' + AsmSym('vtable_' + MangledClassSym(CName)) + '  # VMTAddress')
+    L('    .quad ' + AsmSym('vtable_' + MangledClassSym(AType)) + '  # VMTAddress')
   else
     L('    .quad 0  # VMTAddress (no vtable)');
   L('    .4byte ' + IntToStr(AType.TotalSize()) + '  # InstanceSize');
@@ -723,6 +734,8 @@ end;
   half is the '_g_' symbol itself, its itab half '<sym>_itab' follows it. }
 function TOPDFEmitter.GlobalVarSym(const AVarName: string; AType: TTypeDesc;
   AIsClassVar: Boolean): string;
+var
+  Base: string;
 begin
   if FTargetArch = 4 then
   begin
@@ -731,12 +744,19 @@ begin
     else
       Result := '_g_' + AVarName;
   end
-  else if (AType <> nil) and (AType.Kind = tyInterface) then
-    { Interface globals are two labels, Name_obj + Name_itab -- there is no
-      bare Name symbol.  Point the record at the object-pointer half. }
-    Result := AVarName + '_obj'
   else
-    Result := AVarName;
+  begin
+    if (not AIsClassVar) and (FUnit <> nil) then
+      Base := MangleUnitPrefix(FUnit.Name) + AVarName
+    else
+      Base := AVarName;
+    if (AType <> nil) and (AType.Kind = tyInterface) then
+      { Interface globals are two labels, Name_obj + Name_itab -- there is no
+        bare Name symbol.  Point the record at the object-pointer half. }
+      Result := Base + '_obj'
+    else
+      Result := Base;
+  end;
 end;
 
 procedure TOPDFEmitter.EmitGlobalVar(const AVarName: string; AType: TTypeDesc;
@@ -818,6 +838,11 @@ begin
     docs/language-rationale.adoc, "Fatal runtime errors"). }
   EmitRuntimeHelper(RHK_RAISE,         '_Raise');
   EmitRuntimeHelper(RHK_RUNTIME_ERROR, '_RuntimeError');
+  EmitRuntimeHelper(RHK_LEAK_ENABLED,   'GLTEnabled');
+  EmitRuntimeHelper(RHK_LEAK_COUNT,     'GLTCount');
+  EmitRuntimeHelper(RHK_LEAK_TABLE,     'GLTTable');
+  EmitRuntimeHelper(RHK_ARENA_REGISTRY, 'GArenaRegistry');
+  EmitRuntimeHelper(RHK_LARGE_MAPPED,   'GLargeMapped');
 end;
 
 procedure TOPDFEmitter.EmitParameters(AMethod: TMethodDecl);
@@ -1173,13 +1198,14 @@ end;
 
 procedure TOPDFEmitter.EmitProperties(AClass: TRecordTypeDesc);
 var
-  I: Int;
+  I, Slot: Int;
   PI: TPropertyInfo;
   PropTypeID, ClassTypeID: UInt32;
   ReadType, WriteType: Int;
   RecSize: Int;
   RF: TFieldInfo;
   ReadMethSym, WriteMethSym: string;
+  ReadIsAbstract, WriteIsAbstract: Boolean;
 begin
   if AClass.Properties.Count = 0 then Exit;
   ClassTypeID := GetOrAllocTypeID(AClass.Name);
@@ -1212,11 +1238,11 @@ begin
       recFunctionScope name = the mangled symbol) and inject the call.  The
       symbol is the same one written as ReadAddr/WriteAddr below. }
     if ReadType = PAT_METHOD then
-      ReadMethSym := MethodOwnerSym(AClass.Name) + '_' + PI.ReadMethod
+      ReadMethSym := MethodOwnerSym(AClass) + '_' + PI.ReadMethod
     else
       ReadMethSym := '';
     if WriteType = PAT_METHOD then
-      WriteMethSym := MethodOwnerSym(AClass.Name) + '_' + PI.WriteMethod
+      WriteMethSym := MethodOwnerSym(AClass) + '_' + PI.WriteMethod
     else
       WriteMethSym := '';
 
@@ -1243,7 +1269,14 @@ begin
         L('    .quad 0  # ReadAddr (field not found)');
     end
     else if ReadType = PAT_METHOD then
-      L('    .quad ' + AsmSym(ReadMethSym) + '  # ReadAddr (getter)')
+    begin
+      Slot := AClass.FindVTableSlot(PI.ReadMethod);
+      ReadIsAbstract := (Slot >= 0) and AClass.VTableEntryAt(Slot).IsAbstract;
+      if ReadIsAbstract then
+        L('    .quad 0  # ReadAddr (abstract)')
+      else
+        L('    .quad ' + AsmSym(ReadMethSym) + '  # ReadAddr (getter)');
+    end
     else
       L('    .quad 0  # ReadAddr (none)');
 
@@ -1257,7 +1290,14 @@ begin
         L('    .quad 0  # WriteAddr (field not found)');
     end
     else if WriteType = PAT_METHOD then
-      L('    .quad ' + AsmSym(WriteMethSym) + '  # WriteAddr (setter)')
+    begin
+      Slot := AClass.FindVTableSlot(PI.WriteMethod);
+      WriteIsAbstract := (Slot >= 0) and AClass.VTableEntryAt(Slot).IsAbstract;
+      if WriteIsAbstract then
+        L('    .quad 0  # WriteAddr (abstract)')
+      else
+        L('    .quad ' + AsmSym(WriteMethSym) + '  # WriteAddr (setter)');
+    end
     else
       L('    .quad 0  # WriteAddr (none)');
 

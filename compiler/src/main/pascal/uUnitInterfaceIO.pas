@@ -4,6 +4,7 @@
   SPDX-License-Identifier: Apache-2.0 WITH Swift-exception
   Licensed under the Apache License v2.0 with Runtime Library Exception.
   See LICENSE file in the project root for full license terms.
+  Modified 2026: Bumped IFACE_VERSION to 42 to carry ROUT ExternalLib.
 }
 
 { uUnitInterfaceIO — text-based serializer / deserializer for
@@ -54,7 +55,11 @@ uses
 
 const
   IFACE_MAGIC   = 'BLAISE-IFACE';
-  IFACE_VERSION = 41; { v41: an 'enum' TYPE entry carries its members'
+  IFACE_VERSION = 43; { v43: TRoutineSig carries IsAbstract after IsOverride in
+                          EncodeMethodSig / ReadMethodSig.
+                        v42: ROUT carries ExternalLib after IsVarArgs so
+                          Windows external '<dll>' ABI and imports round-trip.
+                        v41: an 'enum' TYPE entry carries its members'
                           display names after the members (ADR-0143).
                         v40: a VAR entry carries IsTypedConst after IsThreadVar,
                           so an importer keeps a record constant read-only.
@@ -724,6 +729,7 @@ begin
     EncodeQualRefParts(AR.ReturnType.UnitName, AR.ReturnType.TypeName) +
     EncodeBool (AR.IsVirtual) +
     EncodeBool (AR.IsOverride) +
+    EncodeBool (AR.IsAbstract) +
     EncodeLpstr(AR.ResolvedEmitName) +
     EncodeLpstr(IntToStr(AR.VTableSlot)) +
     { static-method flag — distinct from VTableSlot (both static and final
@@ -1216,7 +1222,7 @@ begin
       Line := Line + EncodeBool(R.IsExternal) + EncodeLpstr(R.ExternalName);
       { varargs (v14): a C-variadic external accepts extra call arguments;
         without the flag a cached import re-imposes the fixed arity. }
-      Line := Line + EncodeBool(R.IsVarArgs);
+      Line := Line + EncodeBool(R.IsVarArgs) + EncodeLpstr(R.ExternalLib);
       SB.AppendLine(Line);
     end;
     SB.AppendLine('END');
@@ -1664,6 +1670,35 @@ begin
   end;
 end;
 
+function WriteDocs(AIface: TUnitInterface): string;
+var
+  I:  Int;
+  D:  TDocEntry;
+  SB: TStringBuilder;
+begin
+  if (AIface.Docs = nil) or (AIface.Docs.Count = 0) then
+    Exit('');
+  SB := TStringBuilder.Create();
+  try
+    SB.AppendLine('DOCS ' + IntToStr(AIface.Docs.Count));
+    for I := 0 to AIface.Docs.Count - 1 do
+    begin
+      D := TDocEntry(AIface.Docs.Items[I]);
+      SB.AppendLine(
+        EncodeLpstr(D.Kind) +
+        EncodeLpstr(D.OwnerName) +
+        EncodeLpstr(D.SymbolName) +
+        EncodeLpstr(D.EmitName) +
+        EncodeLpstr(IntToStr(D.Line)) +
+        EncodeLpstr(D.DocText));
+    end;
+    SB.AppendLine('END');
+    Result := SB.ToString();
+  finally
+    SB.Free();
+  end;
+end;
+
 function WriteUnitInterface(AIface: TUnitInterface): string;
 begin
   Result :=
@@ -1675,7 +1710,8 @@ begin
     WriteVars           (AIface) +
     WriteRoutines       (AIface) +
     WriteGenericRoutines(AIface) +
-    WriteInlineBodies   (AIface);
+    WriteInlineBodies   (AIface) +
+    WriteDocs           (AIface);
 end;
 
 { ----- Reader ----------------------------------------------------- }
@@ -2670,6 +2706,7 @@ begin
   Result.ReturnType  := MakeQualRef(RefUnit, RefType);
   Result.IsVirtual   := DecodeBool(AText, APos);
   Result.IsOverride  := DecodeBool(AText, APos);
+  Result.IsAbstract  := DecodeBool(AText, APos);
   Result.ResolvedEmitName := ReadLpstrAt(AText, APos);
   Result.VTableSlot  := StrToInt(ReadLpstrAt(AText, APos));
   { Order must mirror EncodeMethodSig: IsStatic follows VTableSlot, then
@@ -3302,10 +3339,32 @@ begin
     R.IsExternal := DecodeBool(AText, APos);
     R.ExternalName := ReadLpstrAt(AText, APos);
     R.IsVarArgs := DecodeBool(AText, APos);
+    R.ExternalLib := ReadLpstrAt(AText, APos);
     AIface.AddRoutine(R);
   end;
   if ReadTag(AText, APos) <> 'END' then
     raise EIfaceFormatError.Create('ROUT block: missing END marker');
+end;
+
+procedure ReadDocs(const AText: string; var APos: Int; AIface: TUnitInterface);
+var
+  Count, I: Int;
+  D: TDocEntry;
+begin
+  Count := ReadDecimalAt(AText, APos);
+  for I := 0 to Count - 1 do
+  begin
+    D := TDocEntry.Create();
+    D.Kind       := ReadLpstrAt(AText, APos);
+    D.OwnerName  := ReadLpstrAt(AText, APos);
+    D.SymbolName := ReadLpstrAt(AText, APos);
+    D.EmitName   := ReadLpstrAt(AText, APos);
+    D.Line       := StrToIntDef(ReadLpstrAt(AText, APos), 0);
+    D.DocText    := ReadLpstrAt(AText, APos);
+    AIface.AddDoc(D);
+  end;
+  if ReadTag(AText, APos) <> 'END' then
+    raise EIfaceFormatError.Create('DOCS block: missing END marker');
 end;
 
 function ReadUnitInterface(const AText: string): TUnitInterface;
@@ -3331,6 +3390,7 @@ begin
       else if Tag = 'META'    then ReadMeta           (AText, Cur, Result)
       else if Tag = 'GENROUT' then ReadGenericRoutines(AText, Cur, Result)
       else if Tag = 'INLINE'  then ReadInlineBodies   (AText, Cur, Result)
+      else if Tag = 'DOCS'    then ReadDocs           (AText, Cur, Result)
       else if Tag = ''        then Break
       else
         raise EIfaceFormatError.Create(Format(

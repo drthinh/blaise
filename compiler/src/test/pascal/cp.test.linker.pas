@@ -86,6 +86,8 @@ type
       (BUG-20260725-internal-linker-no-symtab) }
     procedure TestExe_SymtabListsDefinitionsWithSizes;
     procedure TestTls_SymtabHoldsSegmentOffsets;
+    procedure TestExe_StripOmitsSymtabAndStrtab;
+    procedure TestExe_SafeIcfFoldsIdenticalFuncs;
   end;
 
   TLinkerE2ETests = class(TTestCase)
@@ -1403,6 +1405,84 @@ begin
   finally
     Lk.Free();
   end;
+end;
+
+procedure TLinkerTests.TestExe_StripOmitsSymtabAndStrtab;
+var
+  LkUnstripped, LkStripped: TLinker;
+  BytesNormal, BytesStripped: string;
+begin
+  LkUnstripped := LinkObjs(
+    ['.globl _start' + LineEnding + '_start:' + LineEnding + 'ret' + LineEnding],
+    '_start', BytesNormal);
+  LkUnstripped.Free();
+
+  LkStripped := TLinker.Create();
+  try
+    LkStripped.Strip := True;
+    LkStripped.AddOwnedObject(ParseElfObject(AssembleToBytes(
+      '.globl _start' + LineEnding + '_start:' + LineEnding + 'ret' + LineEnding),
+      'strip.o'));
+    BytesStripped := LkStripped.LinkToBytes('_start');
+  finally
+    LkStripped.Free();
+  end;
+
+  AssertTrue('stripped binary smaller', Length(BytesStripped) < Length(BytesNormal));
+  AssertTrue('stripped binary omits .symtab', Pos('.symtab', BytesStripped) < 0);
+  AssertTrue('stripped binary omits .strtab', Pos('.strtab', BytesStripped) < 0);
+end;
+
+procedure TLinkerTests.TestExe_SafeIcfFoldsIdenticalFuncs;
+var
+  Src, BytesNoIcf, BytesIcf: string;
+  Lk1, Lk2: TLinker;
+  A1, A2: Int64;
+begin
+  Src :=
+    '.section .text._start,"ax",@progbits' + LineEnding +
+    '.globl _start' + LineEnding +
+    '_start:' + LineEnding +
+    '  callq dup_a' + LineEnding +
+    '  callq dup_b' + LineEnding +
+    '  ret' + LineEnding +
+    '.section .text.dup_a,"ax",@progbits' + LineEnding +
+    '.globl dup_a' + LineEnding +
+    'dup_a:' + LineEnding +
+    '  movl $9, %eax' + LineEnding +
+    '  addl $3, %eax' + LineEnding +
+    '  ret' + LineEnding +
+    '.section .text.dup_b,"ax",@progbits' + LineEnding +
+    '.globl dup_b' + LineEnding +
+    'dup_b:' + LineEnding +
+    '  movl $9, %eax' + LineEnding +
+    '  addl $3, %eax' + LineEnding +
+    '  ret' + LineEnding;
+
+  Lk1 := TLinker.Create();
+  try
+    Lk1.GcSections := True;
+    Lk1.FoldIdentical := False;
+    Lk1.AddOwnedObject(ParseElfObject(AssembleToBytes(Src), 'eicf1.o'));
+    BytesNoIcf := Lk1.LinkToBytes('_start');
+  finally
+    Lk1.Free();
+  end;
+
+  Lk2 := TLinker.Create();
+  try
+    Lk2.GcSections := True;
+    Lk2.FoldIdentical := True;
+    Lk2.AddOwnedObject(ParseElfObject(AssembleToBytes(Src), 'eicf2.o'));
+    BytesIcf := Lk2.LinkToBytes('_start');
+    A1 := Lk2.AddrOfSymbol('dup_a');
+    A2 := Lk2.AddrOfSymbol('dup_b');
+  finally
+    Lk2.Free();
+  end;
+
+  AssertEquals('dup_a and dup_b share address under ELF ICF', A1, A2);
+  AssertTrue('ELF ICF shrinks output size', Length(BytesIcf) < Length(BytesNoIcf));
 end;
 
 procedure TDynLinkerTests.TestDyn_SymtabEmitted;

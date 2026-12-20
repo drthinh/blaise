@@ -815,6 +815,13 @@ begin
       call on both backends }
     if (TFuncCallExpr(AExpr).ResolvedDecl <> nil) or
        IsBuiltinCall(TFuncCallExpr(AExpr), 'ClassCreate') or
+       IsBuiltinCall(TFuncCallExpr(AExpr), 'ParamStr') or
+       IsBuiltinCall(TFuncCallExpr(AExpr), 'ListDir') or
+       IsBuiltinCall(TFuncCallExpr(AExpr), 'GetCurrentDir') or
+       IsBuiltinCall(TFuncCallExpr(AExpr), 'GetTempDir') or
+       IsBuiltinCall(TFuncCallExpr(AExpr), 'GetTempFileName') or
+       IsBuiltinCall(TFuncCallExpr(AExpr), 'GetEnvVar') or
+       IsBuiltinCall(TFuncCallExpr(AExpr), 'GetEnvironmentVariable') or
        TFuncCallExpr(AExpr).IsIndirectCall or
        TFuncCallExpr(AExpr).IsProcFieldCall then
       Result := True;
@@ -1083,6 +1090,7 @@ begin
   if AExpr = nil then Exit;
   if AExpr.ResolvedType = nil then Exit;
   if not AExpr.ResolvedType.IsString() then Exit;
+  if ArcExprOwnsRef(AExpr) then Exit(False);
   { String concatenation: _StringConcat returns an rc = 0 StrAlloc buffer. }
   if AExpr is TBinaryExpr then
     Exit(True);

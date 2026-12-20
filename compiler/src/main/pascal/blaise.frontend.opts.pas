@@ -4,6 +4,7 @@
   SPDX-License-Identifier: Apache-2.0 WITH Swift-exception
   Licensed under the Apache License v2.0 with Runtime Library Exception.
   See LICENSE file in the project root for full license terms.
+  Modified 2026: Added --frm form resource list (FrmFiles).
 }
 
 unit blaise.frontend.opts;
@@ -54,9 +55,19 @@ type
     PrintUnitPaths: Boolean;
     Incremental: Boolean;
     UnitCacheDir: string;
+    Jobs: Int;
+    EmitLibFile: string;
+    StaticLibs: TStringList;    { owned — .a archives passed via --lib }
+    FrmFiles: TStringList;      { owned — .frm files passed via --frm }
     DumpAST: Boolean;
     { --check: parse and analyse only; no code, no output file. }
     Check: Boolean;
+    { --lint / --lint-strict / --lint-out=<file>: AST/semantic style linter. }
+    Lint: Boolean;
+    LintStrict: Boolean;
+    LintOutFile: string;
+    LintDisable: string;
+    LintMaxLines: Int;
     { --diagnostics=json: errors and warnings as JSON objects, one per line
       on stdout, for IDEs. }
     DiagnosticsJson: Boolean;
@@ -81,10 +92,14 @@ constructor TFrontEndOpts.Create;
 begin
   Self.SearchPaths := TStringList.Create();
   Self.Defines := TStringList.Create();
+  Self.StaticLibs := TStringList.Create();
+  Self.FrmFiles := TStringList.Create();
 end;
 
 destructor TFrontEndOpts.Destroy;
 begin
+  Self.FrmFiles.Free();
+  Self.StaticLibs.Free();
   Self.Defines.Free();
   Self.SearchPaths.Free();
   inherited Destroy();

@@ -354,6 +354,7 @@ var
 begin
   if Slot = nil then
     Exit;
+  EnsureWeakMutex();
   pthread_mutex_lock(@WeakMutex);
   WeakUnregister(Slot);
   PP := Slot;
@@ -392,6 +393,13 @@ var
 begin
   if Slot = nil then
     Exit;
+  if WeakEntryCount = 0 then
+  begin
+    PP := Slot;
+    PP^ := nil;
+    Exit;
+  end;
+  EnsureWeakMutex();
   pthread_mutex_lock(@WeakMutex);
   WeakUnregister(Slot);
   PP := Slot;
@@ -405,8 +413,9 @@ var
   S, NS: PWeakSlot;
   PP: ^Pointer;
 begin
-  if Target = nil then
+  if (Target = nil) or (WeakEntryCount = 0) then
     Exit;
+  EnsureWeakMutex();
   pthread_mutex_lock(@WeakMutex);
   if WeakEntryCount = 0 then
   begin

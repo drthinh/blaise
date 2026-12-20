@@ -34,13 +34,14 @@ unit uIfaceObject;
 interface
 
 uses
-  Classes, SysUtils, streams, uElfObject, blaise.machoreader;
+  Classes, SysUtils, streams, uElfObject{$IFNDEF WIN64_ONLY}, blaise.machoreader{$ENDIF};
 
 type
   TObjectFormat = (ofELF, ofMachO);
 
 const
   IFACE_SECTION_ELF    = '.blaise.iface';
+  RES_SECTION_ELF      = '.blaise.res';
   IFACE_SECTION_PECOFF = '.bliface';
   { Mach-O names sections as (segment, section), both capped at 16 chars.  The
     linker already drops this pair (blaise.linker.macho.pas). }
@@ -65,6 +66,10 @@ function ReadBifBytes(const APath: string): string;
 function EmbedBifInObject(const AObjectFile, ABifFile: string;
                           AFormat: TObjectFormat): Boolean;
 
+{ Embed precompiled Win32 .res bytes into an ELF relocatable object under
+  RES_SECTION_ELF (.blaise.res) so .o / .a libraries carry resources cleanly. }
+function EmbedResBytesInObject(const AObjectFile, AResBytes: string): Boolean;
+
 { Extract the embedded iface bytes into a fresh path and return
   it.  Returns '' on absence or any failure.  Caller deletes. }
 function ExtractBifFromObject(const AObjectFile: string;
@@ -74,7 +79,15 @@ function ExtractBifFromObject(const AObjectFile: string;
 function LoadEmbeddedBifString(const AObjectFile: string;
                                AFormat: TObjectFormat): string;
 
+{ Extract .blaise.iface bytes from an in-memory ELF relocatable object byte
+  buffer (e.g. a member unpacked from a static .a archive).  Returns '' if
+  not present or invalid. }
+function ExtractBifFromElfBytes(const AObjBytes: string): string;
+
 implementation
+
+uses
+  uStrCompat, blaise.elfreader;
 
 function SectionName(AFormat: TObjectFormat): string;
 begin
@@ -141,6 +154,11 @@ end;
 { The Mach-O read arm: parse the object and hand back the iface section's
   bytes.  '' when the object carries no such section. }
 function ReadMachOIface(const AObjectFile: string): string;
+{$IFDEF WIN64_ONLY}
+begin
+  Result := '';
+end;
+{$ELSE}
 var
   Bytes: string;
   F:     TMachOFile;
@@ -162,6 +180,7 @@ begin
     F.Free();
   end;
 end;
+{$ENDIF}
 
 function EmbedBifInObject(const AObjectFile, ABifFile: string;
                           AFormat: TObjectFormat): Boolean;
@@ -178,6 +197,21 @@ begin
       WriteLn(StdErr, 'embed iface failed: ', Exception(E).Message);
     on E: Exception do
       WriteLn(StdErr, 'embed iface failed: ', Exception(E).Message);
+  end;
+end;
+
+function EmbedResBytesInObject(const AObjectFile, AResBytes: string): Boolean;
+begin
+  Result := False;
+  if AResBytes = '' then Exit(True);
+  try
+    AppendSection(AObjectFile, RES_SECTION_ELF, AResBytes);
+    Result := True;
+  except
+    on E: EElfObject do
+      WriteLn(StdErr, 'embed res failed: ', Exception(E).Message);
+    on E: Exception do
+      WriteLn(StdErr, 'embed res failed: ', Exception(E).Message);
   end;
 end;
 
@@ -238,6 +272,28 @@ begin
     ReadSection(AObjectFile, SectionName(AFormat), Result);
   except
     on E: EElfObject do
+      Result := '';
+  end;
+end;
+
+function ExtractBifFromElfBytes(const AObjBytes: string): string;
+var
+  Obj: TElfObjectFile;
+  Sec: TRdSection;
+begin
+  Result := '';
+  if AObjBytes = '' then Exit;
+  try
+    Obj := ParseElfObject(AObjBytes, '<archive>');
+    try
+      Sec := Obj.FindSection(IFACE_SECTION_ELF);
+      if Sec <> nil then
+        Result := Sec.Data;
+    finally
+      Obj.Free();
+    end;
+  except
+    on E: Exception do
       Result := '';
   end;
 end;

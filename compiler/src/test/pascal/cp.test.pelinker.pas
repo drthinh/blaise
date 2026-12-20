@@ -19,9 +19,10 @@ unit cp.test.pelinker;
 interface
 
 uses
-  SysUtils, Classes, blaise.testing, uStrCompat,
+  SysUtils, Classes, blaise.testing, uStrCompat, Generics.Collections,
   blaise.pewriter, blaise.pereader, blaise.linker.pe, blaise.elfreader,
-  blaise.assembler.x86_64, blaise.codegen.toolkit;
+  blaise.archive, blaise.assembler.x86_64, blaise.codegen.toolkit,
+  blaise.container.writer;
 
 type
   { The PE linker: ELF relocatable objects in, a PE32+ image out. }
@@ -67,6 +68,14 @@ type
     procedure TestLink_ExportCheck_MissingNameFails;
     procedure TestLink_ExportCheck_ExportedNameLinks;
     procedure TestLink_ExportCheck_DllNotFoundIsTrusted;
+    procedure TestLink_GcSectionsStripsDeadFunctionsAndData;
+    procedure TestLink_GcSectionsKeepsLiveUnwindAndDropsDeadUnwind;
+    procedure TestLink_SafeIcfFoldsIdenticalLeafFuncs;
+    procedure TestLink_DllEmitsExportDirectory;
+    procedure TestLink_ManifestResourceDirectory;
+    procedure TestLink_IconAndManifestResourceDirectory;
+    procedure TestLink_ResFileVersionAndIcon;
+    procedure TestArchive_WriteAndReadRoundTrip;
   end;
 
 implementation
@@ -747,6 +756,430 @@ begin
       Img.SectionOfRva(Img.EntryRva) = Img.Sections[0]);
   finally
     Img.Free();
+  end;
+end;
+
+procedure TPeLinkerTests.TestLink_GcSectionsStripsDeadFunctionsAndData;
+var
+  Src, BytesGc, BytesNoGc: string;
+  LkGc, LkNoGc: TPeLinker;
+begin
+  Src :=
+    '.section .text._start,"ax",@progbits' + NL +
+    '.globl _start' + NL +
+    '_start:' + NL +
+    '  leaq live_str(%rip), %rax' + NL +
+    '  ret' + NL +
+    '.section .text.dead_fn,"ax",@progbits' + NL +
+    '.globl dead_fn' + NL +
+    'dead_fn:' + NL +
+    '  leaq dead_str(%rip), %rax' + NL +
+    '  movq dead_var(%rip), %rax' + NL +
+    '  ret' + NL +
+    '.section .rodata.live_str,"a",@progbits' + NL +
+    'live_str:' + NL +
+    '  .ascii "LIVE_GC_MARKER\0"' + NL +
+    '.section .rodata.dead_str,"a",@progbits' + NL +
+    'dead_str:' + NL +
+    '  .ascii "DEAD_GC_MARKER\0"' + NL +
+    '.section .data.dead_var,"aw",@progbits' + NL +
+    'dead_var:' + NL +
+    '  .ascii "DEAD_VAR_DATA\0"' + NL;
+
+  LkNoGc := TPeLinker.Create();
+  try
+    LkNoGc.AddObject(ParseElfObject(AssembleToBytes(Src), 'gc1.o'));
+    BytesNoGc := LkNoGc.Link('_start');
+  finally
+    LkNoGc.Free();
+  end;
+
+  LkGc := TPeLinker.Create();
+  try
+    LkGc.GcSections := True;
+    LkGc.AddObject(ParseElfObject(AssembleToBytes(Src), 'gc1.o'));
+    BytesGc := LkGc.Link('_start');
+  finally
+    LkGc.Free();
+  end;
+
+  AssertTrue('live marker present', Pos('LIVE_GC_MARKER', BytesGc) >= 0);
+  AssertTrue('dead rodata stripped', Pos('DEAD_GC_MARKER', BytesGc) < 0);
+  AssertTrue('dead data stripped', Pos('DEAD_VAR_DATA', BytesGc) < 0);
+  AssertTrue('dead markers present without GC', Pos('DEAD_GC_MARKER', BytesNoGc) >= 0);
+end;
+
+procedure TPeLinkerTests.TestLink_GcSectionsKeepsLiveUnwindAndDropsDeadUnwind;
+var
+  Src, BytesGc: string;
+  Lk: TPeLinker;
+  Img: TPeImage;
+  I: Int;
+  UnwSec: TPeSection;
+  StartPtr, StopPtr: Int64;
+begin
+  Src :=
+    '.section .text._start,"ax",@progbits' + NL +
+    '.globl _start' + NL +
+    '_start:' + NL +
+    '  leaq __start_blaise_unwind(%rip), %rax' + NL +
+    '  leaq __stop_blaise_unwind(%rip), %rcx' + NL +
+    '  ret' + NL +
+    '.section .text.dead_fn,"ax",@progbits' + NL +
+    '.globl dead_fn' + NL +
+    'dead_fn:' + NL +
+    '  ret' + NL +
+    '.section blaise_unwind._start,"a",@progbits' + NL +
+    '  .long 0x31575542' + NL +   { BUW1 magic }
+    '  .long 1' + NL +
+    '  .quad _start' + NL +
+    '  .quad 8' + NL +
+    '  .long 1' + NL +
+    '  .long 0' + NL +
+    '  .quad 0x1122334455667788' + NL +
+    '.section blaise_unwind.dead_fn,"a",@progbits' + NL +
+    '  .long 0x31575542' + NL +
+    '  .long 1' + NL +
+    '  .quad dead_fn' + NL +
+    '  .quad 1' + NL +
+    '  .long 1' + NL +
+    '  .long 0' + NL +
+    '  .quad 0xAABBCCDDEEFF0011' + NL;
+
+  Lk := TPeLinker.Create();
+  try
+    Lk.GcSections := True;
+    Lk.AddObject(ParseElfObject(AssembleToBytes(Src), 'gcunw.o'));
+    BytesGc := Lk.Link('_start');
+  finally
+    Lk.Free();
+  end;
+
+  Img := ParsePeImage(BytesGc, 'gcunw.exe');
+  try
+    UnwSec := nil;
+    for I := 0 to Img.Sections.Count - 1 do
+      if Img.Sections[I].Name = '.blunw' then
+        UnwSec := Img.Sections[I];
+    AssertNotNull('.blunw exists', UnwSec);
+    { 40 bytes live routine block + 32 bytes trailing catch-all BUW1 block = 72 bytes }
+    AssertTrue('live unwind + catch-all size >= 72', UnwSec.VirtualSize >= 72);
+    AssertTrue('dead unwind dropped', UnwSec.VirtualSize < 100);
+    { Verify catch-all block at end starts with BUW1 and Anchor = ImageBase + TextRva }
+    StartPtr := Img.ReadU32(UnwSec.VirtualAddress + 40);
+    AssertEquals($31575542, StartPtr);
+    StopPtr := Img.ReadU64(UnwSec.VirtualAddress + 48);
+    AssertTrue('catch-all anchor = text va', StopPtr = Img.ImageBase + TextRvaOf(Img));
+  finally
+    Img.Free();
+  end;
+end;
+
+procedure TPeLinkerTests.TestLink_SafeIcfFoldsIdenticalLeafFuncs;
+var
+  Src, BytesNoIcf, BytesIcf: string;
+  Lk1, Lk2: TPeLinker;
+  Img1, Img2: TPeImage;
+begin
+  Src :=
+    '.section .text._start,"ax",@progbits' + NL +
+    '.globl _start' + NL +
+    '_start:' + NL +
+    '  callq fn_a' + NL +
+    '  callq fn_b' + NL +
+    '  ret' + NL +
+    '.section .text.fn_a,"ax",@progbits' + NL +
+    '.globl fn_a' + NL +
+    'fn_a:' + NL +
+    '  movl $42, %eax' + NL +
+    '  addl $1, %eax' + NL +
+    '  ret' + NL +
+    '.section .text.fn_b,"ax",@progbits' + NL +
+    '.globl fn_b' + NL +
+    'fn_b:' + NL +
+    '  movl $42, %eax' + NL +
+    '  addl $1, %eax' + NL +
+    '  ret' + NL;
+
+  Lk1 := TPeLinker.Create();
+  try
+    Lk1.GcSections := True;
+    Lk1.FoldIdentical := False;
+    Lk1.AddObject(ParseElfObject(AssembleToBytes(Src), 'icf1.o'));
+    BytesNoIcf := Lk1.Link('_start');
+  finally
+    Lk1.Free();
+  end;
+
+  Lk2 := TPeLinker.Create();
+  try
+    Lk2.GcSections := True;
+    Lk2.FoldIdentical := True;
+    Lk2.AddObject(ParseElfObject(AssembleToBytes(Src), 'icf2.o'));
+    BytesIcf := Lk2.Link('_start');
+  finally
+    Lk2.Free();
+  end;
+
+  Img1 := ParsePeImage(BytesNoIcf, 'noicf.exe');
+  Img2 := ParsePeImage(BytesIcf, 'icf.exe');
+  try
+    AssertTrue('ICF shrinks PE .text VirtualSize',
+      Img2.Sections[0].VirtualSize < Img1.Sections[0].VirtualSize);
+  finally
+    Img1.Free();
+    Img2.Free();
+  end;
+end;
+
+procedure TPeLinkerTests.TestLink_DllEmitsExportDirectory;
+var
+  Src, BytesDll: string;
+  Lk: TPeLinker;
+  Img: TPeImage;
+begin
+  Src :=
+    '.section .text.Alpha,"ax",@progbits' + NL +
+    '.globl Alpha' + NL +
+    '.type Alpha, @function' + NL +
+    'Alpha:' + NL +
+    '  movl $1, %eax' + NL +
+    '  ret' + NL +
+    '.section .text.Zeta,"ax",@progbits' + NL +
+    '.globl Zeta' + NL +
+    '.type Zeta, @function' + NL +
+    'Zeta:' + NL +
+    '  movl $2, %eax' + NL +
+    '  ret' + NL;
+
+  Lk := TPeLinker.Create();
+  try
+    Lk.GcSections := True;
+    Lk.IsDll := True;
+    Lk.DllName := 'sample.dll';
+    Lk.AddObject(ParseElfObject(AssembleToBytes(Src), 'dll.o'));
+    BytesDll := Lk.Link('');
+  finally
+    Lk.Free();
+  end;
+
+  Img := ParsePeImage(BytesDll, 'sample.dll');
+  try
+    AssertTrue('IMAGE_FILE_DLL characteristic set',
+      (Img.Characteristics and PeFileDll) <> 0);
+    AssertEquals('entry rva 0 allowed for pure DLL', 0, Img.EntryRva);
+    AssertTrue('export directory present', Img.DirectoryRva(PeDirExport) <> 0);
+    AssertEquals('two exported functions', 2, Img.ExportNames.Count);
+    AssertEquals('Alpha first (sorted)', 'Alpha', Img.ExportNames.Strings[0]);
+    AssertEquals('Zeta second (sorted)', 'Zeta', Img.ExportNames.Strings[1]);
+  finally
+    Img.Free();
+  end;
+end;
+
+procedure TPeLinkerTests.TestLink_ManifestResourceDirectory;
+var
+  Src, BytesExe: string;
+  Lk: TPeLinker;
+  Img: TPeImage;
+  I: Int;
+  RsrcSec: TPeSection;
+begin
+  Src :=
+    '.section .text._start,"ax",@progbits' + NL +
+    '.globl _start' + NL +
+    '_start:' + NL +
+    '  xorl %eax, %eax' + NL +
+    '  ret' + NL;
+  Lk := TPeLinker.Create();
+  try
+    Lk.Subsystem := PeSubsystemGui;
+    Lk.ManifestXml := DefaultWindowsGuiManifest();
+    Lk.AddObject(ParseElfObject(AssembleToBytes(Src), 'gui.o'));
+    BytesExe := Lk.Link('_start');
+  finally
+    Lk.Free();
+  end;
+
+  Img := ParsePeImage(BytesExe, 'gui.exe');
+  try
+    AssertEquals('GUI subsystem', PeSubsystemGui, Img.Subsystem);
+    AssertTrue('resource directory present', Img.DirectoryRva(PeDirResource) <> 0);
+    RsrcSec := nil;
+    for I := 0 to Img.Sections.Count - 1 do
+      if Img.Sections[I].Name = '.rsrc' then
+        RsrcSec := Img.Sections[I];
+    AssertNotNull('.rsrc section exists', RsrcSec);
+    AssertTrue('Common-Controls v6 manifest in bytes',
+      Pos('Microsoft.Windows.Common-Controls', BytesExe) >= 0);
+  finally
+    Img.Free();
+  end;
+end;
+
+procedure TPeLinkerTests.TestLink_IconAndManifestResourceDirectory;
+var
+  Src, BytesExe, FakeIco: string;
+  IcoBuf: TByteBuf;
+  Lk: TPeLinker;
+  Img: TPeImage;
+  I: Int;
+  RsrcSec: TPeSection;
+begin
+  { Build a minimal valid 1-image .ico (6 B ICONDIR + 16 B ICONDIRENTRY + 16 B payload) }
+  IcoBuf := TByteBuf.Create();
+  try
+    IcoBuf.PushU16(0);   { idReserved }
+    IcoBuf.PushU16(1);   { idType = ICO }
+    IcoBuf.PushU16(1);   { idCount = 1 }
+    IcoBuf.PushByte(16); { bWidth }
+    IcoBuf.PushByte(16); { bHeight }
+    IcoBuf.PushByte(0);  { bColorCount }
+    IcoBuf.PushByte(0);  { bReserved }
+    IcoBuf.PushU16(1);   { wPlanes }
+    IcoBuf.PushU16(32);  { wBitCount }
+    IcoBuf.PushU32(16);  { dwBytesInRes }
+    IcoBuf.PushU32(22);  { dwImageOffset = 6 + 16 }
+    IcoBuf.AppendBytes('TINY_ICO_TEST_16');
+    FakeIco := IcoBuf.AsString();
+  finally
+    IcoBuf.Free();
+  end;
+
+  Src :=
+    '.section .text._start,"ax",@progbits' + NL +
+    '.globl _start' + NL +
+    '_start:' + NL +
+    '  xorl %eax, %eax' + NL +
+    '  ret' + NL;
+  Lk := TPeLinker.Create();
+  try
+    Lk.Subsystem := PeSubsystemGui;
+    Lk.ManifestXml := DefaultWindowsGuiManifest();
+    Lk.IconBytes := FakeIco;
+    Lk.AddObject(ParseElfObject(AssembleToBytes(Src), 'gui_ico.o'));
+    BytesExe := Lk.Link('_start');
+  finally
+    Lk.Free();
+  end;
+
+  Img := ParsePeImage(BytesExe, 'gui_ico.exe');
+  try
+    AssertEquals('GUI subsystem with icon', PeSubsystemGui, Img.Subsystem);
+    AssertTrue('resource directory present', Img.DirectoryRva(PeDirResource) <> 0);
+    RsrcSec := nil;
+    for I := 0 to Img.Sections.Count - 1 do
+      if Img.Sections[I].Name = '.rsrc' then
+        RsrcSec := Img.Sections[I];
+    AssertNotNull('.rsrc section exists', RsrcSec);
+    AssertTrue('ico payload bytes embedded', Pos('TINY_ICO_TEST_16', BytesExe) >= 0);
+    AssertTrue('manifest embedded alongside icon',
+      Pos('Microsoft.Windows.Common-Controls', BytesExe) >= 0);
+  finally
+    Img.Free();
+  end;
+end;
+
+procedure TPeLinkerTests.TestLink_ResFileVersionAndIcon;
+var
+  Src, BytesExe, FakeRes: string;
+  ResBuf: TByteBuf;
+  Lk: TPeLinker;
+  Img: TPeImage;
+begin
+  ResBuf := TByteBuf.Create();
+  try
+    { 32-byte Win32 .res empty header record }
+    ResBuf.PushU32(0); ResBuf.PushU32(32);
+    ResBuf.PushU16($FFFF); ResBuf.PushU16(0);
+    ResBuf.PushU16($FFFF); ResBuf.PushU16(0);
+    ResBuf.PushU32(0); ResBuf.PushU16(0); ResBuf.PushU16(0);
+    ResBuf.PushU32(0); ResBuf.PushU32(0);
+    { RT_RCDATA (10), ID 101, payload 12 bytes }
+    ResBuf.PushU32(12); ResBuf.PushU32(32);
+    ResBuf.PushU16($FFFF); ResBuf.PushU16(10);
+    ResBuf.PushU16($FFFF); ResBuf.PushU16(101);
+    ResBuf.PushU32(0); ResBuf.PushU16($0030); ResBuf.PushU16($0409);
+    ResBuf.PushU32(0); ResBuf.PushU32(0);
+    ResBuf.AppendBytes('RCDATA_101!!');
+    { RT_VERSION (16), ID 1, payload 8 bytes }
+    ResBuf.PushU32(8); ResBuf.PushU32(32);
+    ResBuf.PushU16($FFFF); ResBuf.PushU16(16);
+    ResBuf.PushU16($FFFF); ResBuf.PushU16(1);
+    ResBuf.PushU32(0); ResBuf.PushU16($0030); ResBuf.PushU16($0409);
+    ResBuf.PushU32(0); ResBuf.PushU32(0);
+    ResBuf.AppendBytes('VERS_123');
+    FakeRes := ResBuf.AsString();
+  finally
+    ResBuf.Free();
+  end;
+
+  Src :=
+    '.section .text._start,"ax",@progbits' + NL +
+    '.globl _start' + NL +
+    '_start:' + NL +
+    '  xorl %eax, %eax' + NL +
+    '  ret' + NL;
+  Lk := TPeLinker.Create();
+  try
+    Lk.Subsystem := PeSubsystemGui;
+    Lk.ManifestXml := DefaultWindowsGuiManifest();
+    Lk.ResBytes := FakeRes;
+    Lk.AddObject(ParseElfObject(AssembleToBytes(Src), 'res_test.o'));
+    BytesExe := Lk.Link('_start');
+  finally
+    Lk.Free();
+  end;
+
+  Img := ParsePeImage(BytesExe, 'res_test.exe');
+  try
+    AssertTrue('resource directory present', Img.DirectoryRva(PeDirResource) <> 0);
+    AssertTrue('RCDATA payload merged into .rsrc', Pos('RCDATA_101!!', BytesExe) >= 0);
+    AssertTrue('VERSION payload merged into .rsrc', Pos('VERS_123', BytesExe) >= 0);
+    AssertTrue('Manifest merged alongside .res', Pos('Microsoft.Windows.Common-Controls', BytesExe) >= 0);
+  finally
+    Img.Free();
+  end;
+end;
+
+procedure TPeLinkerTests.TestArchive_WriteAndReadRoundTrip;
+var
+  Dir, O1, O2, ArPath: string;
+  Paths: TStringList;
+  Members: TList<TArchiveMember>;
+  S1, S2: string;
+  I: Int;
+begin
+  Dir := IncludeTrailingPathDelimiter(GetTempDir()) + 'blaise_ar_test';
+  ForceDirectories(Dir);
+  O1 := Dir + DirectorySeparator + 'short.o';
+  O2 := Dir + DirectorySeparator + 'very_long_unit_name_exceeding_15.o';
+  ArPath := Dir + DirectorySeparator + 'libtest.a';
+  S1 := 'OBJ1_DATA';
+  S2 := 'OBJ2_PAYLOAD_LONG_NAME';
+  WriteFile(O1, S1);
+  WriteFile(O2, S2);
+
+  Paths := TStringList.Create();
+  Members := TList<TArchiveMember>.Create();
+  try
+    Paths.Add(O1);
+    Paths.Add(O2);
+    WriteArchiveFile(ArPath, Paths);
+    ReadArchiveFile(ArPath, Members);
+    AssertEquals('2 archive members', 2, Members.Count);
+    AssertEquals('short.o', Members[0].Name);
+    AssertEquals(S1, Members[0].Data);
+    AssertEquals('very_long_unit_name_exceeding_15.o', Members[1].Name);
+    AssertEquals(S2, Members[1].Data);
+  finally
+    for I := 0 to Members.Count - 1 do
+      Members[I].Free();
+    Members.Free();
+    Paths.Free();
+    DeleteFile(O1);
+    DeleteFile(O2);
+    DeleteFile(ArPath);
   end;
 end;
 

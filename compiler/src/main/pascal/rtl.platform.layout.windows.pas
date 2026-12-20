@@ -343,7 +343,6 @@ begin
 end;
 
 initialization
-  if GPlatformLayout = nil then
-    GPlatformLayout := TPlatformLayoutWindows.Create();
+  GParkState := 0;
 
 end.

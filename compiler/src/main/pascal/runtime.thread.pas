@@ -49,11 +49,12 @@ function GetCPUCount: Int;
 var N: Int64;
 begin
   { The name is numbered per OS (Linux 84, FreeBSD/Darwin 58), so it comes from
-    the layout rather than a constant here.  There is no safe default: FreeBSD's
-    84 is _SC_THREAD_CPUTIME and answers 200112 instead of -1, so guessing wrong
-    produces a large positive "CPU count" that passes every sanity check the
-    callers apply. }
-  N := sysconf(GPlatformLayout.SC_NPROCESSORS_ONLN());
+    the layout rather than a constant here.  On Windows GPlatformLayout may be
+    nil when no layout object was needed; Windows' sysconf ignores the name. }
+  if GPlatformLayout <> nil then
+    N := sysconf(GPlatformLayout.SC_NPROCESSORS_ONLN())
+  else
+    N := sysconf(0);
   if N > 0 then
     Result := Int32(N)
   else

@@ -293,6 +293,20 @@ begin
   g_unw_stop := AStop;
 end;
 
+{$IFNDEF CPUARM64}
+function _UnwStartSym: Pointer; assembler; nostackframe;
+asm
+  leaq __start_blaise_unwind(%rip), %rax
+  ret
+end;
+
+function _UnwStopSym: Pointer; assembler; nostackframe;
+asm
+  leaq __stop_blaise_unwind(%rip), %rax
+  ret
+end;
+{$ENDIF}
+
 function _UnwindLastWalk: Int;
 begin
   Result := g_unw_frames;
@@ -475,6 +489,13 @@ var
   Blk, Rtn: Pointer;
 begin
   g_unw_frames := 0;
+{$IFNDEF CPUARM64}
+  if (g_unw_start = nil) and (g_unw_stop = nil) then
+  begin
+    g_unw_start := _UnwStartSym();
+    g_unw_stop := _UnwStopSym();
+  end;
+{$ENDIF}
   if g_unw_start = nil then Exit;
   TargetFP := UInt(PPointer(ATarget + JB_FP_OFS)^);
   { this frame, then _Raise's: the walk starts in _Raise's caller }

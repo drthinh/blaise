@@ -40,6 +40,9 @@ function Adler32(const AData: string): UInt32;
 { Continues the Adler-32 AAdler (1 to start) over AData. }
 function Adler32Update(AAdler: UInt32; const AData: string): UInt32;
 
+{ Continues the Adler-32 AAdler over ACount bytes at ABuf. }
+function Adler32UpdateBuf(AAdler: UInt32; ABuf: Pointer; ACount: Int): UInt32;
+
 implementation
 
 const
@@ -91,10 +94,9 @@ type
   PCrcWord = ^UInt32;
 
 var
-  { CrcTable0 is the classic byte-at-a-time table; CrcTable1..3 carry a
-    byte's effect through one, two and three more bytes, so four bytes are
-    taken in one step ("slicing by four"). }
-  CrcTable0, CrcTable1, CrcTable2, CrcTable3: array[0..255] of UInt32;
+  { CrcTable0..7: slicing-by-8 lookup tables for x86-64. }
+  CrcTable0, CrcTable1, CrcTable2, CrcTable3,
+  CrcTable4, CrcTable5, CrcTable6, CrcTable7: array[0..255] of UInt32;
 
 procedure BuildCrcTable;
 var
@@ -120,22 +122,45 @@ begin
     CrcTable2[N] := C;
     C := CrcTable0[C and $FF] xor (C shr 8);
     CrcTable3[N] := C;
+    C := CrcTable0[C and $FF] xor (C shr 8);
+    CrcTable4[N] := C;
+    C := CrcTable0[C and $FF] xor (C shr 8);
+    CrcTable5[N] := C;
+    C := CrcTable0[C and $FF] xor (C shr 8);
+    CrcTable6[N] := C;
+    C := CrcTable0[C and $FF] xor (C shr 8);
+    CrcTable7[N] := C;
   end;
 end;
 
-{ Reads four bytes as one word: the first is its low byte on the
-  little-endian targets Blaise has (x86-64), which also allow unaligned
-  reads. }
+{ Slicing-by-8 CRC-32 over ABuf (little-endian x86-64). }
 function Crc32UpdateBuf(ACrc: UInt32; ABuf: Pointer; ACount: Int): UInt32;
 var
   P: ^Byte;
   W: PCrcWord;
-  C: UInt32;
+  C, One, Two: UInt32;
   N: Int;
 begin
   P := ABuf;
   C := ACrc xor $FFFFFFFF;
   N := ACount;
+  while N >= 8 do
+  begin
+    W := Pointer(P);
+    One := C xor W^;
+    W := Pointer(P + 4);
+    Two := W^;
+    C := CrcTable7[One and $FF] xor
+         CrcTable6[(One shr 8) and $FF] xor
+         CrcTable5[(One shr 16) and $FF] xor
+         CrcTable4[One shr 24] xor
+         CrcTable3[Two and $FF] xor
+         CrcTable2[(Two shr 8) and $FF] xor
+         CrcTable1[(Two shr 16) and $FF] xor
+         CrcTable0[Two shr 24];
+    P := P + 8;
+    N := N - 8;
+  end;
   while N >= 4 do
   begin
     W := Pointer(P);
@@ -168,31 +193,63 @@ begin
   Result := Crc32Update(0, AData);
 end;
 
-function Adler32Update(AAdler: UInt32; const AData: string): UInt32;
+function Adler32UpdateBuf(AAdler: UInt32; ABuf: Pointer; ACount: Int): UInt32;
 var
   A, B: UInt32;
-  I, N, Chunk: Int;
+  P: PChar;
+  N, Chunk: Int;
 begin
+  if (ABuf = nil) or (ACount <= 0) then
+    Exit(AAdler);
   A := AAdler and $FFFF;
   B := (AAdler shr 16) and $FFFF;
-  I := 0;
-  N := Length(AData);
-  while I < N do
+  P := PChar(ABuf);
+  N := ACount;
+  while N > 0 do
   begin
-    Chunk := N - I;
+    Chunk := N;
     if Chunk > ADLER_NMAX then
       Chunk := ADLER_NMAX;
+    N := N - Chunk;
+    while Chunk >= 16 do
+    begin
+      A := A + (P[0] and $FF);  B := B + A;
+      A := A + (P[1] and $FF);  B := B + A;
+      A := A + (P[2] and $FF);  B := B + A;
+      A := A + (P[3] and $FF);  B := B + A;
+      A := A + (P[4] and $FF);  B := B + A;
+      A := A + (P[5] and $FF);  B := B + A;
+      A := A + (P[6] and $FF);  B := B + A;
+      A := A + (P[7] and $FF);  B := B + A;
+      A := A + (P[8] and $FF);  B := B + A;
+      A := A + (P[9] and $FF);  B := B + A;
+      A := A + (P[10] and $FF); B := B + A;
+      A := A + (P[11] and $FF); B := B + A;
+      A := A + (P[12] and $FF); B := B + A;
+      A := A + (P[13] and $FF); B := B + A;
+      A := A + (P[14] and $FF); B := B + A;
+      A := A + (P[15] and $FF); B := B + A;
+      P := P + 16;
+      Chunk := Chunk - 16;
+    end;
     while Chunk > 0 do
     begin
-      A := A + Byte(AData[I]);
+      A := A + (P[0] and $FF);
       B := B + A;
-      I := I + 1;
+      P := P + 1;
       Chunk := Chunk - 1;
     end;
     A := A mod ADLER_MOD;
     B := B mod ADLER_MOD;
   end;
   Result := (B shl 16) or A;
+end;
+
+function Adler32Update(AAdler: UInt32; const AData: string): UInt32;
+begin
+  if Length(AData) = 0 then
+    Exit(AAdler);
+  Result := Adler32UpdateBuf(AAdler, Pointer(AData), Length(AData));
 end;
 
 function Adler32(const AData: string): UInt32;

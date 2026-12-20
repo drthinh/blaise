@@ -128,6 +128,7 @@ function _libc_cxa_atexit(Fn, Arg, DsoHandle: Pointer): Int32;
   variables of generic types"). }
 procedure _StaticSlotRegister(ASlot, ARelease: Pointer);
 procedure _StaticSlotsRelease;
+procedure _ArcEnterMultiThreaded;
 
 implementation
 
@@ -173,11 +174,18 @@ function  _BlaiseGetMem(Size: Int64): Pointer; external name '_BlaiseGetMem';
 procedure _RuntimeError(ACode: Int32; const AMsg: string); external name '_RuntimeError';
 procedure _BlaiseFreeMem(Ptr: Pointer);          external name '_BlaiseFreeMem';
 procedure _WeakZeroSlots(Target: Pointer);       external name '_WeakZeroSlots';
+procedure _SetStaticSlotsFiniHook(AHook: Pointer); external name '_SetStaticSlotsFiniHook';
 
 function  _AtomicAddInt32(Ptr: PInteger; Delta: Int32): Int32;
             external name '_AtomicAddInt32';
 function  _AtomicSubInt32(Ptr: PInteger; Delta: Int32): Int32;
             external name '_AtomicSubInt32';
+{$IFDEF WINDOWS}
+procedure _ArcAcquireSRWLock(Lock: Pointer); cdecl;
+  external 'kernel32' name 'AcquireSRWLockExclusive';
+procedure _ArcReleaseSRWLock(Lock: Pointer); cdecl;
+  external 'kernel32' name 'ReleaseSRWLockExclusive';
+{$ENDIF}
 
 procedure MemCopy(Dst, Src: Pointer; N: Int64);
 begin
@@ -240,6 +248,32 @@ var
   GLTTombstone: Pointer;  { sentinel for deleted slots, set to Pointer(1) at init }
   GLTTagString:  Pointer; { sentinel classname tag for leaked strings, Pointer(2) }
   GLTTagDynArray: Pointer; { sentinel classname tag for leaked dyn-arrays, Pointer(3) }
+  { Starts 0 (.bss) on Windows so single-threaded ARC AddRef/Release skips lock xadd;
+    _ArcEnterMultiThreaded sets it to 1 atomically before CreateThread in pthread_create. }
+  GArcMultiThreaded: Int32;
+  GLTSrwLock: Pointer; { Win32 SRWLOCK (= 0 / SRWLOCK_INIT in .bss) }
+
+procedure LTLock;
+begin
+  {$IFDEF WINDOWS}
+  if GArcMultiThreaded <> 0 then
+    _ArcAcquireSRWLock(@GLTSrwLock);
+  {$ENDIF}
+end;
+
+procedure LTUnlock;
+begin
+  {$IFDEF WINDOWS}
+  if GArcMultiThreaded <> 0 then
+    _ArcReleaseSRWLock(@GLTSrwLock);
+  {$ENDIF}
+end;
+
+procedure _ArcEnterMultiThreaded;
+begin
+  if GArcMultiThreaded = 0 then
+    _AtomicAddInt32(@GArcMultiThreaded, 1);
+end;
 
 function LTHash(P: Pointer): Int;
 var
@@ -257,6 +291,7 @@ var
   Slot: ^Pointer;
   LineSlot: ^Int64;
 begin
+  LTLock();
   Idx := LTHash(Key);
   Step := 0;
   while Step < LT_BUCKETS do
@@ -272,11 +307,13 @@ begin
       LineSlot := Pointer(Pointer(Slot) + 8);
       LineSlot^ := Line;
       Inc(GLTCount);
+      LTUnlock();
       Exit;
     end;
     Idx := (Idx + 1) and (LT_BUCKETS - 1);
     Inc(Step);
   end;
+  LTUnlock();
 end;
 
 procedure LTDelete(Key: Pointer);
@@ -284,21 +321,24 @@ var
   Idx, Step: Int;
   Slot: ^Pointer;
 begin
+  LTLock();
   Idx := LTHash(Key);
   Step := 0;
   while Step < LT_BUCKETS do
   begin
     Slot := Pointer(GLTTable + Idx * LT_BUCKET_SZ);
-    if Slot^ = nil then Exit;
+    if Slot^ = nil then begin LTUnlock(); Exit; end;
     if Slot^ = Key then
     begin
       Slot^ := GLTTombstone;
       Dec(GLTCount);
+      LTUnlock();
       Exit;
     end;
     Idx := (Idx + 1) and (LT_BUCKETS - 1);
     Inc(Step);
   end;
+  LTUnlock();
 end;
 
 procedure WriteStr(Msg: Pointer; Len: Int);
@@ -379,7 +419,8 @@ var
   RC: Int;
 begin
   if not GLTEnabled then Exit;
-  if GLTCount = 0 then Exit;
+  LTLock();
+  if GLTCount = 0 then begin LTUnlock(); Exit; end;
   WriteStr('Blaise leak report:', 19);
   WriteNL();
   WriteStr('  ', 2);
@@ -429,6 +470,7 @@ begin
       WriteNL();
     end;
   end;
+  LTUnlock();
 end;
 
 procedure _LeakTrackDynArray(Ptr: Pointer; ANew: Int32);
@@ -524,12 +566,22 @@ procedure _ClassRelease(UserPtr: Pointer);
 var
   Base: PChar;
   OldRC: Int;
+  RCSlot: PInteger;
   CleanupSlot: PPointer;
   Cleanup: TFieldCleanupProc;
 begin
   if UserPtr = nil then Exit;
   Base := PChar(UserPtr) - CLASS_HDR;
-  OldRC := _AtomicSubInt32(PInteger(Base), 1);
+  {$IFDEF WINDOWS}
+  if GArcMultiThreaded = 0 then
+  begin
+    RCSlot := PInteger(Base);
+    OldRC := RCSlot^;
+    RCSlot^ := OldRC - 1;
+  end
+  else
+  {$ENDIF}
+    OldRC := _AtomicSubInt32(PInteger(Base), 1);
   if OldRC = 1 then
   begin
     if GLTEnabled then
@@ -564,7 +616,15 @@ begin
   if Ptr = nil then Exit;
   RC := PInteger(Ptr + STR_RC_OFS);
   if RC^ = IMMORTAL then Exit;
-  OldRC := _AtomicAddInt32(RC, 1);
+  {$IFDEF WINDOWS}
+  if GArcMultiThreaded = 0 then
+  begin
+    OldRC := RC^;
+    RC^ := OldRC + 1;
+  end
+  else
+  {$ENDIF}
+    OldRC := _AtomicAddInt32(RC, 1);
   if (OldRC = 0) and GLTEnabled then
     LTInsert(Ptr, GLTTagString, nil, 0);
 end;
@@ -573,26 +633,36 @@ procedure _StringRelease(Ptr: Pointer);
 var
   RC: PInteger;
   LN, CP: PStrLen;
-  OldRC: Int;
+  RCVal, OldRC: Int32;
+  LNVal, CPVal: Int64;
 begin
   if Ptr = nil then Exit;
   RC := PInteger(Ptr + STR_RC_OFS);
-  if RC^ = IMMORTAL then Exit;
-  LN := Ptr + STR_LEN_OFS;
-  CP := Ptr + STR_CAP_OFS;
-  { Header sanity checks inlined — this is the hottest runtime function
-    (one call per string release, ~350M per compiler self-compile) and the
-    out-of-line _StringReleaseCheck call doubled its cost.  DiagAbort is
-    the cold path. }
-  if RC^ < -1 then
+  RCVal := RC^;
+  if RCVal <= IMMORTAL then
+  begin
+    if RCVal = IMMORTAL then Exit;
     DiagAbort('blaise: _StringRelease double-free (refcount < -1)', 51);
-  if (LN^ < 0) or (LN^ > MAX_STR_LEN) then
-    DiagAbort('blaise: _StringRelease corrupted header (bad length)', 55);
-  if (CP^ < LN^) or (CP^ > MAX_STR_LEN) then
-    DiagAbort('blaise: _StringRelease corrupted header (bad capacity)', 57);
-  OldRC := _AtomicSubInt32(RC, 1);
+  end;
+  {$IFDEF WINDOWS}
+  if GArcMultiThreaded = 0 then
+  begin
+    OldRC := RCVal;
+    RC^ := RCVal - 1;
+  end
+  else
+  {$ENDIF}
+    OldRC := _AtomicSubInt32(RC, 1);
   if OldRC = 1 then
   begin
+    LN := Ptr + STR_LEN_OFS;
+    CP := Ptr + STR_CAP_OFS;
+    LNVal := LN^;
+    CPVal := CP^;
+    if UInt64(LNVal) > MAX_STR_LEN then
+      DiagAbort('blaise: _StringRelease corrupted header (bad length)', 55);
+    if (CPVal < LNVal) or (UInt64(CPVal) > MAX_STR_LEN) then
+      DiagAbort('blaise: _StringRelease corrupted header (bad capacity)', 57);
     if GLTEnabled then LTDelete(Ptr);
     _BlaiseFreeMem(Ptr - STR_HDR_SIZE);
   end;
@@ -613,7 +683,15 @@ begin
   if Ptr = nil then Exit;
   RC := PInteger(Ptr + DA_RC_OFS);
   if RC^ = IMMORTAL then Exit;
-  OldRC := _AtomicAddInt32(RC, 1);
+  {$IFDEF WINDOWS}
+  if GArcMultiThreaded = 0 then
+  begin
+    OldRC := RC^;
+    RC^ := OldRC + 1;
+  end
+  else
+  {$ENDIF}
+    OldRC := _AtomicAddInt32(RC, 1);
   if (OldRC = 0) and GLTEnabled then
     LTInsert(Ptr, GLTTagDynArray, nil, 0);
 end;
@@ -629,7 +707,15 @@ begin
   if Ptr = nil then Exit;
   RC := PInteger(Ptr + DA_RC_OFS);
   if RC^ = IMMORTAL then Exit;
-  OldRC := _AtomicSubInt32(RC, 1);
+  {$IFDEF WINDOWS}
+  if GArcMultiThreaded = 0 then
+  begin
+    OldRC := RC^;
+    RC^ := OldRC - 1;
+  end
+  else
+  {$ENDIF}
+    OldRC := _AtomicSubInt32(RC, 1);
   if OldRC = 1 then
   begin
     if GLTEnabled then LTDelete(Ptr);
@@ -960,10 +1046,19 @@ end;
 procedure _ClassAddRef(UserPtr: Pointer);
 var
   Hdr: Pointer;
+  RCSlot: PInteger;
 begin
   if UserPtr = nil then Exit;
   Hdr := UserPtr - CLASS_HDR;
-  _AtomicAddInt32(PInteger(Hdr), 1);
+  {$IFDEF WINDOWS}
+  if GArcMultiThreaded = 0 then
+  begin
+    RCSlot := PInteger(Hdr);
+    RCSlot^ := RCSlot^ + 1;
+  end
+  else
+  {$ENDIF}
+    _AtomicAddInt32(PInteger(Hdr), 1);
 end;
 
 procedure _ClassFree(UserPtr: Pointer);
@@ -1235,6 +1330,7 @@ var
   I: Int64;
   Grown: Pointer;
 begin
+  _SetStaticSlotsFiniHook(Pointer(@_StaticSlotsRelease));
   for I := 0 to GStaticSlotCount - 1 do
     if PPointer(GStaticSlots + I * 16)^ = ASlot then
       Exit;

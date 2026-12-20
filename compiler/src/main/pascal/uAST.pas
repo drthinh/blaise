@@ -1265,6 +1265,8 @@ type
                                        params and locals, no try/loops/raise/nested defs.
                                        Codegen may inline calls to this function at the call
                                        site instead of emitting a real call instruction. }
+    IsCrossUnitInlineSafe: Boolean;  { pure scalar leaf body with no calls/globals/ResultAssign;
+                                       safe to inline across unit boundaries via .blaise.iface }
     { Nested procedures (procedure declared inside another procedure's var block):
       CapturedVars lists the names of outer-scope variables that this nested
       proc reads or writes (set by uSemantic).  Codegen passes each as an
@@ -1701,6 +1703,7 @@ type
     GenericIntfInstances:   TObjectList;
     GenericRecordInstances: TObjectList;
     LinkLibs:               TObjectList; { owned TLinkLibDecl — libraries to link, collected by the parser }
+    ResourceFiles:          TStringList; { owned — .rc/.res paths from $R/$RESOURCE directives }
     constructor Create;
     destructor Destroy; override;
   end;
@@ -1773,6 +1776,10 @@ const
 
 { AExpr is an index check the semantic pass made (INDEX_CHECK_NAME). }
 function IsIndexCheck(AExpr: TASTExpr): Boolean;
+
+{ True when ADecl's body is a pure leaf scalar routine that can be safely
+  serialised into .blaise.iface and inlined across unit boundaries. }
+function IsCrossUnitInlineSafeDecl(ADecl: TMethodDecl): Boolean;
 
 implementation
 
@@ -2695,6 +2702,7 @@ begin
   GenericIntfInstances   := TObjectList.Create(True);
   GenericRecordInstances := TObjectList.Create(True);
   LinkLibs               := TObjectList.Create(True);
+  ResourceFiles          := TStringList.Create();
 end;
 
 destructor TUnit.Destroy;
@@ -3738,6 +3746,163 @@ begin
     Result := ADecl.NestedEmitName
   else
     Result := ADecl.Name;
+end;
+
+function IsCrossUnitSafeScalarKind(AKind: TTypeKind): Boolean;
+begin
+  Result := AKind in [tyInteger, tyInt64, tyUInt32, tyUInt64,
+                      tySmallInt, tyWord, tyByte, tyBoolean,
+                      tyDouble, tySingle, tyInt8];
+end;
+
+function HasInlineParamName(ADecl: TMethodDecl; const AName: string): Boolean;
+var
+  I: Int;
+begin
+  Result := False;
+  for I := 0 to ADecl.Params.Count - 1 do
+    if SameText(TMethodParam(ADecl.Params.Items[I]).ParamName, AName) then
+      Exit(True);
+end;
+
+function CrossUnitUnsafeExpr(AExpr: TASTExpr; ADecl: TMethodDecl): Boolean;
+var
+  IE: TIdentExpr;
+  Bin: TBinaryExpr;
+begin
+  Result := True;
+  if AExpr = nil then Exit(False);
+  if (AExpr is TIntLiteral) or (AExpr is TFloatLiteral) then Exit(False);
+  if AExpr is TIdentExpr then
+  begin
+    IE := TIdentExpr(AExpr);
+    if (IE.QualifierUnit <> '') or IE.IsGlobal or IE.IsThreadVar or
+       IE.IsImplicitSelf or (IE.ImplicitFieldInfo <> nil) or
+       IE.IsImplicitSelfMethod or IE.IsMetaclassRef or
+       (IE.ConstArraySymbol <> '') or (IE.LoweredExpr <> nil) or
+       (IE.ParamMode <> pmNone) then
+      Exit(True);
+    if SameText(IE.Name, 'True') or SameText(IE.Name, 'False') then
+      Exit(False);
+    if IE.IsConstant then Exit(True);
+    if SameText(IE.Name, 'Result') and (ADecl.ResolvedReturnType <> nil) then
+      Exit(False);
+    Result := not HasInlineParamName(ADecl, IE.Name);
+    Exit;
+  end;
+  if AExpr is TBinaryExpr then
+  begin
+    Bin := TBinaryExpr(AExpr);
+    if (Bin.ResolvedOperator <> nil) or (Bin.LoweredCall <> nil) or (Bin.Op = boIn) then Exit(True);
+    Result := CrossUnitUnsafeExpr(Bin.Left, ADecl) or CrossUnitUnsafeExpr(Bin.Right, ADecl);
+    Exit;
+  end;
+  if AExpr is TNotExpr then
+  begin
+    Result := CrossUnitUnsafeExpr(TNotExpr(AExpr).Expr, ADecl);
+    Exit;
+  end;
+  if AExpr is TNegExpr then
+  begin
+    if TNegExpr(AExpr).LoweredCall <> nil then Exit(True);
+    Result := CrossUnitUnsafeExpr(TNegExpr(AExpr).Expr, ADecl);
+    Exit;
+  end;
+end;
+
+function CrossUnitUnsafeStmt(AStmt: TASTStmt; ADecl: TMethodDecl): Boolean;
+var
+  I, J: Int;
+  Cmp: TCompoundStmt;
+  Asg: TAssignment;
+  Ifs: TIfStmt;
+  Cs: TCaseStmt;
+  Br: TCaseBranch;
+begin
+  Result := True;
+  if AStmt = nil then Exit(False);
+  if AStmt is TCompoundStmt then
+  begin
+    Cmp := TCompoundStmt(AStmt);
+    for I := 0 to Cmp.Stmts.Count - 1 do
+      if CrossUnitUnsafeStmt(TASTStmt(Cmp.Stmts.Items[I]), ADecl) then Exit(True);
+    Exit(False);
+  end;
+  if AStmt is TAssignment then
+  begin
+    Asg := TAssignment(AStmt);
+    if (not SameText(Asg.Name, 'Result')) or (ADecl.ResolvedReturnType = nil) or
+       (Asg.QualifierUnit <> '') or Asg.IsGlobal or Asg.IsThreadVar or
+       Asg.IsVarParam or Asg.IsWeakLhs then
+      Exit(True);
+    Result := CrossUnitUnsafeExpr(Asg.Expr, ADecl);
+    Exit;
+  end;
+  if AStmt is TIfStmt then
+  begin
+    Ifs := TIfStmt(AStmt);
+    if CrossUnitUnsafeExpr(Ifs.Condition, ADecl) then Exit(True);
+    if CrossUnitUnsafeStmt(Ifs.ThenStmt, ADecl) then Exit(True);
+    if (Ifs.ElseStmt <> nil) and CrossUnitUnsafeStmt(Ifs.ElseStmt, ADecl) then Exit(True);
+    Exit(False);
+  end;
+  if AStmt is TExitStmt then
+  begin
+    { Note: EncodeStmtNode omits ExitStmt.ResultAssign, so only bare Exit compiles identical. }
+    Result := (TExitStmt(AStmt).Value <> nil) or (TExitStmt(AStmt).ResultAssign <> nil);
+    Exit;
+  end;
+  if AStmt is TCaseStmt then
+  begin
+    Cs := TCaseStmt(AStmt);
+    if Cs.IsStringCase then Exit(True);
+    if CrossUnitUnsafeExpr(Cs.Selector, ADecl) then Exit(True);
+    for I := 0 to Cs.Branches.Count - 1 do
+    begin
+      Br := TCaseBranch(Cs.Branches.Items[I]);
+      for J := 0 to Br.Values.Count - 1 do
+        if CrossUnitUnsafeExpr(TASTExpr(Br.Values.Items[J]), ADecl) then Exit(True);
+      if CrossUnitUnsafeStmt(Br.Stmt, ADecl) then Exit(True);
+    end;
+    if (Cs.ElseStmt <> nil) and CrossUnitUnsafeStmt(Cs.ElseStmt, ADecl) then Exit(True);
+    Exit(False);
+  end;
+end;
+
+function IsCrossUnitInlineSafeDecl(ADecl: TMethodDecl): Boolean;
+var
+  I: Int;
+  Par: TMethodParam;
+begin
+  Result := False;
+  if ADecl = nil then Exit;
+  if ADecl.Body = nil then Exit;
+  if not (ADecl.IsInlineCandidate or ADecl.IsInline) then Exit;
+  if ADecl.IsExternal or ADecl.IsVirtual or ADecl.IsOverride or
+     ADecl.IsAbstract or ADecl.IsOverload or (ADecl.OwnerTypeName <> '') or
+     (ADecl.TypeParams <> nil) or (ADecl.EnclosingDecl <> nil) or
+     ADecl.IsAnonThunk then
+    Exit;
+  if (ADecl.CapturedVars <> nil) and (ADecl.CapturedVars.Count > 0) then Exit;
+  if (ADecl.EnvCaptured <> nil) and (ADecl.EnvCaptured.Count > 0) then Exit;
+  if (ADecl.BlockEnvCaptured <> nil) and (ADecl.BlockEnvCaptured.Count > 0) then Exit;
+  if (ADecl.ResolvedReturnType <> nil) and
+     not IsCrossUnitSafeScalarKind(ADecl.ResolvedReturnType.Kind) then
+    Exit;
+  for I := 0 to ADecl.Params.Count - 1 do
+  begin
+    Par := TMethodParam(ADecl.Params.Items[I]);
+    if Par.IsVarParam or Par.IsOpenArray or (Par.ResolvedType = nil) or
+       not IsCrossUnitSafeScalarKind(Par.ResolvedType.Kind) then
+      Exit;
+  end;
+  if (ADecl.Body.Decls <> nil) and (ADecl.Body.Decls.Count > 0) then Exit;
+  if (ADecl.Body.TypeDecls <> nil) and (ADecl.Body.TypeDecls.Count > 0) then Exit;
+  if (ADecl.Body.ConstDecls <> nil) and (ADecl.Body.ConstDecls.Count > 0) then Exit;
+  if (ADecl.Body.ProcDecls <> nil) and (ADecl.Body.ProcDecls.Count > 0) then Exit;
+  for I := 0 to ADecl.Body.Stmts.Count - 1 do
+    if CrossUnitUnsafeStmt(TASTStmt(ADecl.Body.Stmts.Items[I]), ADecl) then Exit;
+  Result := True;
 end;
 
 end.

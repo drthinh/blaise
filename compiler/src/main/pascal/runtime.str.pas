@@ -291,42 +291,214 @@ end;
 { _StringPos(Sub, S) : Integer  — 0-based; -1 if not found           }
 { ------------------------------------------------------------------ }
 
+{$IFNDEF CPUARM64}
+function _SseFindByte16(P: Pointer; Blocks: Int64; B: Int32): Int64; assembler; nostackframe;
+asm
+  movd %edx, %xmm0
+  punpcklbw %xmm0, %xmm0
+  punpcklbw %xmm0, %xmm0
+  pshufd $0, %xmm0, %xmm0
+  xorq %rax, %rax
+.Lfb16_loop:
+  movdqu (%rdi), %xmm1
+  pcmpeqb %xmm0, %xmm1
+  pmovmskb %xmm1, %ecx
+  testl %ecx, %ecx
+  jnz .Lfb16_hit
+  addq $16, %rdi
+  addq $16, %rax
+  decq %rsi
+  jnz .Lfb16_loop
+  movq $-1, %rax
+  ret
+.Lfb16_hit:
+  bsfl %ecx, %ecx
+  addq %rcx, %rax
+  ret
+end;
+
+function _SseFindPair16(P: Pointer; Blocks: Int64; FirstB, LastB: Int32; LastOff: Int64): Int64;
+  assembler; nostackframe;
+asm
+  movd %edx, %xmm0
+  punpcklbw %xmm0, %xmm0
+  punpcklbw %xmm0, %xmm0
+  pshufd $0, %xmm0, %xmm0
+  movd %ecx, %xmm1
+  punpcklbw %xmm1, %xmm1
+  punpcklbw %xmm1, %xmm1
+  pshufd $0, %xmm1, %xmm1
+  addq %rdi, %r8
+  xorq %rax, %rax
+.Lfp16_loop:
+  movdqu (%rdi), %xmm2
+  pcmpeqb %xmm0, %xmm2
+  movdqu (%r8), %xmm3
+  pcmpeqb %xmm1, %xmm3
+  pand %xmm3, %xmm2
+  pmovmskb %xmm2, %ecx
+  testl %ecx, %ecx
+  jnz .Lfp16_hit
+  addq $16, %rdi
+  addq $16, %r8
+  addq $16, %rax
+  decq %rsi
+  jnz .Lfp16_loop
+  movq $-1, %rax
+  ret
+.Lfp16_hit:
+  bsfl %ecx, %ecx
+  addq %rcx, %rax
+  ret
+end;
+
+function _SseDiff16(P1, P2: Pointer; Blocks: Int64): Int64; assembler; nostackframe;
+asm
+  xorq %rax, %rax
+.Lsd16_loop:
+  movdqu (%rdi), %xmm0
+  movdqu (%rsi), %xmm1
+  pcmpeqb %xmm1, %xmm0
+  pmovmskb %xmm0, %ecx
+  xorl $0xFFFF, %ecx
+  jnz .Lsd16_diff
+  addq $16, %rdi
+  addq $16, %rsi
+  addq $16, %rax
+  decq %rdx
+  jnz .Lsd16_loop
+  movq $-1, %rax
+  ret
+.Lsd16_diff:
+  bsfl %ecx, %ecx
+  addq %rcx, %rax
+  ret
+end;
+
+function _SseAsciiSameText16(A, B: Pointer; Blocks: Int64): Int64; assembler; nostackframe;
+asm
+  movl $0x25252525, %eax
+  movd %eax, %xmm3
+  pshufd $0, %xmm3, %xmm3
+  movl $0x65656565, %eax
+  movd %eax, %xmm4
+  pshufd $0, %xmm4, %xmm4
+  movl $0x20202020, %eax
+  movd %eax, %xmm5
+  pshufd $0, %xmm5, %xmm5
+  xorq %rax, %rax
+.Lsst16_loop:
+  movdqu (%rdi), %xmm0
+  movdqu (%rsi), %xmm1
+  movdqa %xmm0, %xmm2
+  por %xmm1, %xmm2
+  pmovmskb %xmm2, %ecx
+  testl %ecx, %ecx
+  jnz .Lsst16_done
+  movdqa %xmm0, %xmm2
+  paddb %xmm3, %xmm2
+  pcmpgtb %xmm4, %xmm2
+  pand %xmm5, %xmm2
+  paddb %xmm2, %xmm0
+  movdqa %xmm1, %xmm2
+  paddb %xmm3, %xmm2
+  pcmpgtb %xmm4, %xmm2
+  pand %xmm5, %xmm2
+  paddb %xmm2, %xmm1
+  pcmpeqb %xmm1, %xmm0
+  pmovmskb %xmm0, %ecx
+  cmpl $65535, %ecx
+  jne .Lsst16_done
+  addq $16, %rdi
+  addq $16, %rsi
+  addq $16, %rax
+  decq %rdx
+  jnz .Lsst16_loop
+.Lsst16_done:
+  ret
+end;
+{$ENDIF}
+
+function FindByteFast(P: PChar; Len: Int64; B: Int32): Int64;
+var
+  I, Blk, Pos16: Int64;
+begin
+  I := 0;
+  {$IFNDEF CPUARM64}
+  if Len >= 16 then
+  begin
+    Blk := Len shr 4;
+    Pos16 := _SseFindByte16(Pointer(P), Blk, B);
+    if Pos16 >= 0 then Exit(Pos16);
+    I := Blk shl 4;
+  end;
+  {$ENDIF}
+  while I < Len do
+  begin
+    if P[I] = B then Exit(I);
+    Inc(I);
+  end;
+  Result := -1;
+end;
+
 function _StringPos(Sub, S: Pointer): Int64;
 var
-  SLen, SubLen: Int64;
+  SLen, SubLen, Limit: Int64;
   SData, SubData: PChar;
-  I, J: Int64;
+  I, J, Hit, Blk: Int64;
+  FirstB, LastB: Int32;
   Match: Boolean;
 begin
   SLen   := StrLen(S);
   SubLen := StrLen(Sub);
   if SubLen = 0 then
-  begin
     Exit(0);
-  end;
   if SubLen > SLen then
-  begin
     Exit(-1);
-  end;
   SData   := StrData(S);
   SubData := StrData(Sub);
+  FirstB := SubData[0];
+  Limit := SLen - SubLen;
+  if SubLen = 1 then
+    Exit(FindByteFast(SData, SLen, FirstB));
+  LastB := SubData[SubLen - 1];
   I := 0;
-  while I <= SLen - SubLen do
+  while I <= Limit do
   begin
-    Match := True;
-    J := 0;
-    while J < SubLen do
+    {$IFNDEF CPUARM64}
+    if (Limit - I + 1) >= 16 then
     begin
-      if SData[I + J] <> SubData[J] then
+      Blk := (Limit - I + 1) shr 4;
+      Hit := _SseFindPair16(Pointer(SData + I), Blk, FirstB, LastB, SubLen - 1);
+      if Hit < 0 then
       begin
-        Match := False;
-        Break;
+        I := I + (Blk shl 4);
+        Continue;
       end;
-      Inc(J);
-    end;
-    if Match then
+      I := I + Hit;
+    end
+    else
+    {$ENDIF}
     begin
-      Exit(I);
+      Hit := FindByteFast(SData + I, Limit - I + 1, FirstB);
+      if Hit < 0 then Exit(-1);
+      I := I + Hit;
+    end;
+    if SData[I + SubLen - 1] = LastB then
+    begin
+      Match := True;
+      J := 1;
+      while J < SubLen - 1 do
+      begin
+        if SData[I + J] <> SubData[J] then
+        begin
+          Match := False;
+          Break;
+        end;
+        Inc(J);
+      end;
+      if Match then
+        Exit(I);
     end;
     Inc(I);
   end;
@@ -340,41 +512,67 @@ end;
 
 function _StringPosEx(Sub, S: Pointer; StartPos: Int64): Int64;
 var
-  SLen, SubLen: Int64;
+  SLen, SubLen, Limit: Int64;
   SData, SubData: PChar;
-  I, J: Int64;
+  I, J, Hit, Blk: Int64;
+  FirstB, LastB: Int32;
   Match: Boolean;
 begin
   SLen   := StrLen(S);
   SubLen := StrLen(Sub);
   if SubLen = 0 then
-  begin
     Exit(0);
-  end;
   if (SubLen > SLen) or (StartPos >= SLen) then
-  begin
     Exit(-1);
-  end;
   SData   := StrData(S);
   SubData := StrData(Sub);
   if StartPos < 0 then StartPos := 0;
-  I := StartPos;
-  while I <= SLen - SubLen do
+  FirstB := SubData[0];
+  Limit := SLen - SubLen;
+  if SubLen = 1 then
   begin
-    Match := True;
-    J := 0;
-    while J < SubLen do
+    Hit := FindByteFast(SData + StartPos, Limit - StartPos + 1, FirstB);
+    if Hit < 0 then Exit(-1);
+    Exit(StartPos + Hit);
+  end;
+  LastB := SubData[SubLen - 1];
+  I := StartPos;
+  while I <= Limit do
+  begin
+    {$IFNDEF CPUARM64}
+    if (Limit - I + 1) >= 16 then
     begin
-      if SData[I + J] <> SubData[J] then
+      Blk := (Limit - I + 1) shr 4;
+      Hit := _SseFindPair16(Pointer(SData + I), Blk, FirstB, LastB, SubLen - 1);
+      if Hit < 0 then
       begin
-        Match := False;
-        Break;
+        I := I + (Blk shl 4);
+        Continue;
       end;
-      Inc(J);
-    end;
-    if Match then
+      I := I + Hit;
+    end
+    else
+    {$ENDIF}
     begin
-      Exit(I);
+      Hit := FindByteFast(SData + I, Limit - I + 1, FirstB);
+      if Hit < 0 then Exit(-1);
+      I := I + Hit;
+    end;
+    if SData[I + SubLen - 1] = LastB then
+    begin
+      Match := True;
+      J := 1;
+      while J < SubLen - 1 do
+      begin
+        if SData[I + J] <> SubData[J] then
+        begin
+          Match := False;
+          Break;
+        end;
+        Inc(J);
+      end;
+      if Match then
+        Exit(I);
     end;
     Inc(I);
   end;
@@ -503,7 +701,7 @@ var
   Base:    Pointer;
   RC:      ^Int32;
   LN, CP:  PStrLen;
-  SLen, TLen: Int64;
+  SLen, TLen, NewLen, CapVal, NewCap: Int64;
   NulPtr:  PChar;
 begin
   TLen := StrLen(T);
@@ -516,7 +714,22 @@ begin
     if RC^ = 1 then
     begin
       SLen := StrLen(S);
-      Base := _BlaiseReallocMem(S - STR_HDR_SIZE, STR_HDR_SIZE + SLen + TLen + 1);
+      NewLen := SLen + TLen;
+      CP := S + STR_CAP_OFS;
+      CapVal := CP^;
+      if NewLen <= CapVal then
+      begin
+        MemCopy(S + SLen, T, TLen);
+        LN := S + STR_LEN_OFS;
+        LN^ := NewLen;
+        NulPtr := PChar(S);
+        NulPtr[NewLen] := 0;
+        Exit;
+      end;
+      NewCap := NewLen;
+      if (SLen >= 16) and (NewCap < SLen * 2) then
+        NewCap := SLen * 2;
+      Base := _BlaiseReallocMem(S - STR_HDR_SIZE, STR_HDR_SIZE + NewCap + 1);
       NewS := Base + STR_HDR_SIZE;
       if NewS <> S then
       begin
@@ -530,11 +743,11 @@ begin
         Src := T;
       MemCopy(NewS + SLen, Src, TLen);
       LN := NewS + STR_LEN_OFS;
-      LN^ := SLen + TLen;
+      LN^ := NewLen;
       CP := NewS + STR_CAP_OFS;
-      CP^ := SLen + TLen;
+      CP^ := NewCap;
       NulPtr := PChar(NewS);
-      NulPtr[SLen + TLen] := 0;
+      NulPtr[NewLen] := 0;
       Slot^ := NewS;
       Exit;
     end;
@@ -572,29 +785,145 @@ begin
     _libc_memset(ResData + CopyLen, 0, N - CopyLen);
 end;
 
+{ Unicode UTF-8 case folding helpers (ASCII, Latin-1/Ext-A/B, Vietnamese, Greek, Cyrillic).
+  Mapped codepoints preserve UTF-8 byte length so in-place/exact-length transform works cleanly. }
+function UnicodeUpperCP(CP: Int64): Int64;
+begin
+  if (CP >= 97) and (CP <= 122) then Exit(CP - 32);
+  if ((CP >= $00E0) and (CP <= $00F6)) or ((CP >= $00F8) and (CP <= $00FE)) then
+    Exit(CP - $20);
+  if CP = $00FF then Exit($0178);
+  if (CP >= $0100) and (CP <= $012F) and ((CP and 1) = 1) then Exit(CP - 1);
+  if (CP >= $0132) and (CP <= $0137) and ((CP and 1) = 1) then Exit(CP - 1);
+  if (CP >= $0139) and (CP <= $0148) and ((CP and 1) = 0) then Exit(CP - 1);
+  if (CP >= $014A) and (CP <= $0177) and ((CP and 1) = 1) then Exit(CP - 1);
+  if (CP >= $0179) and (CP <= $017E) and ((CP and 1) = 0) then Exit(CP - 1);
+  if (CP = $01A1) or (CP = $01B0) then Exit(CP - 1);
+  if ((CP >= $03B1) and (CP <= $03C1)) or ((CP >= $03C3) and (CP <= $03CB)) then
+    Exit(CP - $20);
+  if CP = $0451 then Exit($0401);
+  if (CP >= $0430) and (CP <= $044F) then Exit(CP - $20);
+  if (CP >= $1EA0) and (CP <= $1EF9) and ((CP and 1) = 1) then Exit(CP - 1);
+  Result := CP;
+end;
+
+function UnicodeLowerCP(CP: Int64): Int64;
+begin
+  if (CP >= 65) and (CP <= 90) then Exit(CP + 32);
+  if ((CP >= $00C0) and (CP <= $00D6)) or ((CP >= $00D8) and (CP <= $00DE)) then
+    Exit(CP + $20);
+  if CP = $0178 then Exit($00FF);
+  if (CP >= $0100) and (CP <= $012F) and ((CP and 1) = 0) then Exit(CP + 1);
+  if (CP >= $0132) and (CP <= $0137) and ((CP and 1) = 0) then Exit(CP + 1);
+  if (CP >= $0139) and (CP <= $0148) and ((CP and 1) = 1) then Exit(CP + 1);
+  if (CP >= $014A) and (CP <= $0177) and ((CP and 1) = 0) then Exit(CP + 1);
+  if (CP >= $0179) and (CP <= $017E) and ((CP and 1) = 1) then Exit(CP + 1);
+  if (CP = $01A0) or (CP = $01AF) then Exit(CP + 1);
+  if ((CP >= $0391) and (CP <= $03A1)) or ((CP >= $03A3) and (CP <= $03AB)) then
+    Exit(CP + $20);
+  if CP = $0401 then Exit($0451);
+  if (CP >= $0410) and (CP <= $042F) then Exit(CP + $20);
+  if (CP >= $1EA0) and (CP <= $1EF9) and ((CP and 1) = 0) then Exit(CP + 1);
+  Result := CP;
+end;
+
+function DecodeUtf8Step(P: PChar; Len: Int64; var I: Int64): Int64;
+var
+  B0, B1, B2: Int64;
+begin
+  B0 := P[I];
+  if B0 < 128 then
+  begin
+    Inc(I);
+    Exit(B0);
+  end;
+  if ((B0 and $E0) = $C0) and (I + 1 < Len) and ((P[I + 1] and $C0) = $80) then
+  begin
+    Result := ((B0 and $1F) shl 6) or (P[I + 1] and $3F);
+    I := I + 2;
+    Exit;
+  end;
+  if ((B0 and $F0) = $E0) and (I + 2 < Len) and
+     ((P[I + 1] and $C0) = $80) and ((P[I + 2] and $C0) = $80) then
+  begin
+    B1 := P[I + 1] and $3F;
+    B2 := P[I + 2] and $3F;
+    Result := ((B0 and $0F) shl 12) or (B1 shl 6) or B2;
+    I := I + 3;
+    Exit;
+  end;
+  { 4-byte or invalid byte: pass through as unique marker or codepoint > $FFFF }
+  if ((B0 and $F8) = $F0) and (I + 3 < Len) and
+     ((P[I + 1] and $C0) = $80) and ((P[I + 2] and $C0) = $80) and ((P[I + 3] and $C0) = $80) then
+  begin
+    Result := ((B0 and $07) shl 18) or ((P[I + 1] and $3F) shl 12) or
+              ((P[I + 2] and $3F) shl 6) or (P[I + 3] and $3F);
+    I := I + 4;
+    Exit;
+  end;
+  Inc(I);
+  Result := B0;
+end;
+
+procedure EncodeUtf8Bytes(CP: Int64; Dst: PChar; StartIdx, RawBytes: Int64);
+begin
+  if RawBytes = 1 then
+    Dst[StartIdx] := CP
+  else if RawBytes = 2 then
+  begin
+    Dst[StartIdx]     := $C0 or ((CP shr 6) and $1F);
+    Dst[StartIdx + 1] := $80 or (CP and $3F);
+  end
+  else
+  begin
+    Dst[StartIdx]     := $E0 or ((CP shr 12) and $0F);
+    Dst[StartIdx + 1] := $80 or ((CP shr 6) and $3F);
+    Dst[StartIdx + 2] := $80 or (CP and $3F);
+  end;
+end;
+
 { ------------------------------------------------------------------ }
 { _StringUpperCase                                                     }
 { ------------------------------------------------------------------ }
 
 function _StringUpperCase(S: Pointer): Pointer;
 var
-  Len:     Int64;
-  SrcData: PChar;
-  DstData: PChar;
-  I, C:    Int64;
+  Len:      Int64;
+  SrcData:  PChar;
+  DstData:  PChar;
+  I, C:     Int64;
+  SIdx, CP: Int64;
 begin
   Len    := StrLen(S);
   Result := StrAlloc(Len);
   if Result = nil then Exit;
   SrcData := StrData(S);
   DstData := StrData(Result);
-  for I := 0 to Len - 1 do
+  I := 0;
+  while I < Len do
   begin
     C := SrcData[I];
-    if (C >= 97) and (C <= 122) then
-      DstData[I] := C - 32
+    if C >= 128 then
+    begin
+      SIdx := I;
+      CP := DecodeUtf8Step(SrcData, Len, I);
+      if (I - SIdx <= 3) and (CP >= $80) and (CP <= $FFFF) then
+        EncodeUtf8Bytes(UnicodeUpperCP(CP), DstData, SIdx, I - SIdx)
+      else
+        while SIdx < I do
+        begin
+          DstData[SIdx] := SrcData[SIdx];
+          Inc(SIdx);
+        end;
+    end
     else
-      DstData[I] := C;
+    begin
+      if (C >= 97) and (C <= 122) then
+        DstData[I] := C - 32
+      else
+        DstData[I] := C;
+      Inc(I);
+    end;
   end;
 end;
 
@@ -604,23 +933,42 @@ end;
 
 function _StringLowerCase(S: Pointer): Pointer;
 var
-  Len:     Int64;
-  SrcData: PChar;
-  DstData: PChar;
-  I, C:    Int64;
+  Len:      Int64;
+  SrcData:  PChar;
+  DstData:  PChar;
+  I, C:     Int64;
+  SIdx, CP: Int64;
 begin
   Len    := StrLen(S);
   Result := StrAlloc(Len);
   if Result = nil then Exit;
   SrcData := StrData(S);
   DstData := StrData(Result);
-  for I := 0 to Len - 1 do
+  I := 0;
+  while I < Len do
   begin
     C := SrcData[I];
-    if (C >= 65) and (C <= 90) then
-      DstData[I] := C + 32
+    if C >= 128 then
+    begin
+      SIdx := I;
+      CP := DecodeUtf8Step(SrcData, Len, I);
+      if (I - SIdx <= 3) and (CP >= $80) and (CP <= $FFFF) then
+        EncodeUtf8Bytes(UnicodeLowerCP(CP), DstData, SIdx, I - SIdx)
+      else
+        while SIdx < I do
+        begin
+          DstData[SIdx] := SrcData[SIdx];
+          Inc(SIdx);
+        end;
+    end
     else
-      DstData[I] := C;
+    begin
+      if (C >= 65) and (C <= 90) then
+        DstData[I] := C + 32
+      else
+        DstData[I] := C;
+      Inc(I);
+    end;
   end;
 end;
 
@@ -663,30 +1011,84 @@ end;
 { ------------------------------------------------------------------ }
 
 function _StringSameText(S1, S2: Pointer): Int32;
+type
+  PUInt64 = ^UInt64;
 var
-  Len1, Len2, I: Int64;
-  D1, D2:        PChar;
-  C1, C2:        Int64;
+  Len1, Len2, I, I2, Blk: Int64;
+  D1, D2:            PChar;
+  C1, C2:            Int64;
+  CP1, CP2:          Int64;
 begin
+  if S1 = S2 then
+    Exit(1);
   Len1 := StrLen(S1);
   Len2 := StrLen(S2);
   if Len1 <> Len2 then
-  begin
     Exit(0);
-  end;
+  if Len1 = 0 then
+    Exit(1);
   D1 := StrData(S1);
   D2 := StrData(S2);
-  for I := 0 to Len1 - 1 do
+  I := 0;
+  {$IFNDEF CPUARM64}
+  if Len1 >= 16 then
+  begin
+    Blk := Len1 shr 4;
+    I := _SseAsciiSameText16(Pointer(D1), Pointer(D2), Blk);
+    if I = Len1 then Exit(1);
+  end;
+  {$ENDIF}
+  while I + 8 <= Len1 do
+  begin
+    if (PUInt64(D1 + I)^ or PUInt64(D2 + I)^) and UInt64($8080808080808080) <> 0 then
+      Break;
+    if PUInt64(D1 + I)^ <> PUInt64(D2 + I)^ then
+    begin
+      if ((PUInt64(D1 + I)^ xor PUInt64(D2 + I)^) and UInt64($DFDFDFDFDFDFDFDF)) <> 0 then
+        Exit(0);
+      I2 := 0;
+      while I2 < 8 do
+      begin
+        C1 := D1[I + I2];
+        C2 := D2[I + I2];
+        if C1 <> C2 then
+        begin
+          C1 := C1 or 32;
+          if (C1 < 97) or (C1 > 122) then Exit(0);
+        end;
+        Inc(I2);
+      end;
+    end;
+    I := I + 8;
+  end;
+  if I = Len1 then Exit(1);
+  { Back up off any UTF-8 continuation byte if fast loop stopped mid-codepoint. }
+  while (I > 0) and ((D1[I] and $C0) = $80) do
+    Dec(I);
+  I2 := I;
+  while (I < Len1) and (I2 < Len2) do
   begin
     C1 := D1[I];
-    C2 := D2[I];
-    if (C1 >= 65) and (C1 <= 90) then C1 := C1 + 32;
-    if (C2 >= 65) and (C2 <= 90) then C2 := C2 + 32;
-    if C1 <> C2 then
+    C2 := D2[I2];
+    if (C1 < 128) and (C2 < 128) then
     begin
-      Exit(0);
+      if C1 <> C2 then
+      begin
+        if (C1 >= 65) and (C1 <= 90) then C1 := C1 + 32;
+        if (C2 >= 65) and (C2 <= 90) then C2 := C2 + 32;
+        if C1 <> C2 then Exit(0);
+      end;
+      Inc(I);
+      Inc(I2);
+    end
+    else
+    begin
+      CP1 := UnicodeLowerCP(DecodeUtf8Step(D1, Len1, I));
+      CP2 := UnicodeLowerCP(DecodeUtf8Step(D2, Len2, I2));
+      if CP1 <> CP2 then Exit(0);
     end;
   end;
+  if (I <> Len1) or (I2 <> Len2) then Exit(0);
   Result := 1;
 end;
 
@@ -695,6 +1097,19 @@ end;
 { Buf must have at least 21 bytes.  Returns character count.         }
 { ------------------------------------------------------------------ }
 
+const
+  DIGIT_PAIRS =
+    '00010203040506070809' +
+    '10111213141516171819' +
+    '20212223242526272829' +
+    '30313233343536373839' +
+    '40414243444546474849' +
+    '50515253545556575859' +
+    '60616263646566676869' +
+    '70717273747576777879' +
+    '80818283848586878889' +
+    '90919293949596979899';
+
 function WriteDecimal(N: Int64; Buf: PChar): Int;
 var
   IsNeg: Boolean;
@@ -702,17 +1117,13 @@ var
   Pos:   Int;
   Tmp:   array[0..21] of Byte;   { stack scratch — this is the hottest
                                    integer-to-text path; no heap traffic }
-  TP:    PChar;
+  TP, Pairs: PChar;
   I, J:  Int;
-  Digit: Int;
+  PairIdx: Int;
 begin
-  TP  := PChar(@Tmp[0]);
+  TP    := PChar(@Tmp[0]);
+  Pairs := PChar(Pointer(DIGIT_PAIRS));
   IsNeg := N < 0;
-  { Extract digits working on the negative magnitude.  The two's-complement
-    negative range reaches Low(Int64) = -9223372036854775808, whereas its
-    positive counterpart does not exist — negating first would overflow and
-    leave the value negative, printing only the sign.  Keeping the value
-    negative and negating each remainder avoids that. }
   if IsNeg then
     NegN := N
   else
@@ -725,11 +1136,24 @@ begin
   else
   begin
     Pos := 0;
-    while NegN < 0 do
+    while NegN <= -100 do
     begin
-      Digit  := -Int32(NegN mod 10);
-      TP[Pos] := 48 + Digit;
-      NegN   := NegN div 10;
+      PairIdx := -Int32(NegN mod 100) * 2;
+      TP[Pos]     := Pairs[PairIdx + 1];
+      TP[Pos + 1] := Pairs[PairIdx];
+      NegN        := NegN div 100;
+      Pos         := Pos + 2;
+    end;
+    if NegN <= -10 then
+    begin
+      PairIdx := -Int32(NegN) * 2;
+      TP[Pos]     := Pairs[PairIdx + 1];
+      TP[Pos + 1] := Pairs[PairIdx];
+      Pos         := Pos + 2;
+    end
+    else
+    begin
+      TP[Pos] := 48 - Int32(NegN);
       Inc(Pos);
     end;
   end;
@@ -791,11 +1215,12 @@ function WriteDecimalU(N: UInt64; Buf: PChar): Int;
 var
   Pos:   Int;
   Tmp:   array[0..21] of Byte;
-  TP:    PChar;
+  TP, Pairs: PChar;
   I, J:  Int;
-  Digit: Int;
+  PairIdx: Int;
 begin
-  TP  := PChar(@Tmp[0]);
+  TP    := PChar(@Tmp[0]);
+  Pairs := PChar(Pointer(DIGIT_PAIRS));
   if N = UInt64(0) then
   begin
     TP[0] := 48;  { '0' }
@@ -804,11 +1229,24 @@ begin
   else
   begin
     Pos := 0;
-    while N > UInt64(0) do
+    while N >= UInt64(100) do
     begin
-      Digit   := Int32(N mod UInt64(10));
-      TP[Pos] := 48 + Digit;
-      N       := N div UInt64(10);
+      PairIdx     := Int32(N mod UInt64(100)) * 2;
+      TP[Pos]     := Pairs[PairIdx + 1];
+      TP[Pos + 1] := Pairs[PairIdx];
+      N           := N div UInt64(100);
+      Pos         := Pos + 2;
+    end;
+    if N >= UInt64(10) then
+    begin
+      PairIdx     := Int32(N) * 2;
+      TP[Pos]     := Pairs[PairIdx + 1];
+      TP[Pos + 1] := Pairs[PairIdx];
+      Pos         := Pos + 2;
+    end
+    else
+    begin
+      TP[Pos] := 48 + Int32(N);
       Inc(Pos);
     end;
   end;
@@ -1120,20 +1558,32 @@ var
   Len1, Len2, Len: Int64;
   D1, D2:          PChar;
   I, C1, C2:       Int64;
+  Blk, Diff:       Int64;
 begin
+  if S1 = S2 then Exit(0);
   Len1 := StrLen(S1);
   Len2 := StrLen(S2);
   if Len1 < Len2 then Len := Len1 else Len := Len2;
   D1 := StrData(S1);
   D2 := StrData(S2);
-  for I := 0 to Len - 1 do
+  I := 0;
+  {$IFNDEF CPUARM64}
+  if Len >= 16 then
+  begin
+    Blk := Len shr 4;
+    Diff := _SseDiff16(Pointer(D1), Pointer(D2), Blk);
+    if Diff >= 0 then
+      Exit(Int32(D1[Diff]) - Int32(D2[Diff]));
+    I := Blk shl 4;
+  end;
+  {$ENDIF}
+  while I < Len do
   begin
     C1 := D1[I];
     C2 := D2[I];
     if C1 <> C2 then
-    begin
       Exit(C1 - C2);
-    end;
+    Inc(I);
   end;
   { the sign of the length difference, which need not fit an Integer }
   if Len1 < Len2 then Result := -1
@@ -1147,29 +1597,40 @@ end;
 
 function _StringCompareText(S1, S2: Pointer): Int32;
 var
-  Len1, Len2, Len: Int64;
-  D1, D2:          PChar;
-  I, C1, C2:       Int64;
+  Len1, Len2: Int64;
+  D1, D2:     PChar;
+  I1, I2:     Int64;
+  C1, C2:     Int64;
+  CP1, CP2:   Int64;
 begin
+  if S1 = S2 then Exit(0);
   Len1 := StrLen(S1);
   Len2 := StrLen(S2);
-  if Len1 < Len2 then Len := Len1 else Len := Len2;
   D1 := StrData(S1);
   D2 := StrData(S2);
-  for I := 0 to Len - 1 do
+  I1 := 0;
+  I2 := 0;
+  while (I1 < Len1) and (I2 < Len2) do
   begin
-    C1 := D1[I];
-    C2 := D2[I];
-    if (C1 >= 65) and (C1 <= 90) then C1 := C1 + 32;
-    if (C2 >= 65) and (C2 <= 90) then C2 := C2 + 32;
-    if C1 <> C2 then
+    C1 := D1[I1];
+    C2 := D2[I2];
+    if (C1 < 128) and (C2 < 128) then
     begin
-      Exit(C1 - C2);
+      if (C1 >= 65) and (C1 <= 90) then C1 := C1 + 32;
+      if (C2 >= 65) and (C2 <= 90) then C2 := C2 + 32;
+      if C1 <> C2 then Exit(Int32(C1 - C2));
+      Inc(I1);
+      Inc(I2);
+    end
+    else
+    begin
+      CP1 := UnicodeLowerCP(DecodeUtf8Step(D1, Len1, I1));
+      CP2 := UnicodeLowerCP(DecodeUtf8Step(D2, Len2, I2));
+      if CP1 <> CP2 then Exit(Int32(CP1 - CP2));
     end;
   end;
-  { the sign of the length difference, which need not fit an Integer }
-  if Len1 < Len2 then Result := -1
-  else if Len1 > Len2 then Result := 1
+  if I1 < Len1 then Result := 1
+  else if I2 < Len2 then Result := -1
   else Result := 0;
 end;
 

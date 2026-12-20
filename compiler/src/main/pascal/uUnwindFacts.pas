@@ -101,6 +101,7 @@ type
   TUnwRoutine = class
   public
     StartLbl, CovLoLbl, CovHiLbl, EndLbl: string;
+    SymName: string;
     Slots: TList<TUnwFactSlot>;
     Ranges: TList<TUnwFactRange>;
     constructor Create(const AStart: string);
@@ -127,7 +128,8 @@ type
     function NewLabel(const AName: string): string;
     { The routine whose code starts at AStartLbl; facts until EndRoutine
       belong to it.  Routines do not nest: their code is contiguous. }
-    procedure BeginRoutine(const AStartLbl: string);
+    procedure BeginRoutine(const AStartLbl: string;
+      const ASymName: string = '');
     { Slot coverage: from ALoLbl (after the prologue has zeroed every
       managed slot) up to AHiLbl (the exit label: the epilogue releases
       the slots itself and does not nil them). }
@@ -175,6 +177,9 @@ type
       end of the object's text (unused, and need not be emitted, when no
       routine was recorded: see RoutineCount). }
     function BlockText(const ASection, AAlign8, AWord, AHiLbl: string): string;
+    { Per-routine blocks, each in its own `blaise_unwind.<sym>` section so
+      section-level linker GC keeps only the blocks of live routines. }
+    function PerRoutineBlocksText(const AAlign8, AWord: string): string;
   end;
 
 implementation
@@ -225,12 +230,14 @@ begin
   FLabelN := FLabelN + 1;
 end;
 
-procedure TUnwindFacts.BeginRoutine(const AStartLbl: string);
+procedure TUnwindFacts.BeginRoutine(const AStartLbl: string;
+  const ASymName: string);
 begin
   if FCur <> nil then
     raise EUnwindFacts.Create('unwind facts: routine ' + AStartLbl +
       ' begins inside routine ' + FCur.StartLbl);
   FCur := TUnwRoutine.Create(AStartLbl);
+  FCur.SymName := ASymName;
   if FFirstStart = '' then
     FFirstStart := AStartLbl;
 end;
@@ -528,6 +535,123 @@ begin
     end;
     Result := SB.ToString();
   finally
+    SB.Free();
+  end;
+end;
+
+function TUnwindFacts.PerRoutineBlocksText(const AAlign8,
+  AWord: string): string;
+var
+  SB: TStringBuilder;
+  LocalPtrs: TStringList;
+  I, J, Bytes, LocalLoc, LocalAux: Int;
+  R: TUnwRoutine;
+  S: TUnwFactSlot;
+  G: TUnwFactRange;
+  Tag: string;
+
+  procedure W(const ALine: string);
+  begin
+    SB.Append(ALine);
+    SB.Append(LineEnding);
+  end;
+
+  function AddLocalPtr(const ASym: string): Int;
+  begin
+    Result := LocalPtrs.IndexOf(ASym);
+    if Result < 0 then
+      Result := LocalPtrs.Add(ASym);
+  end;
+
+begin
+  if FCur <> nil then
+    raise EUnwindFacts.Create('unwind facts: routine ' + FCur.StartLbl +
+      ' still open at the end of the object');
+  if FRoutines.Count = 0 then
+  begin
+    Result := '';
+    Exit;
+  end;
+  SB := TStringBuilder.Create();
+  LocalPtrs := TStringList.Create();
+  try
+    for I := 0 to FRoutines.Count - 1 do
+    begin
+      R := FRoutines.Get(I);
+      LocalPtrs.Clear();
+      for J := 0 to R.Slots.Count - 1 do
+      begin
+        S := R.Slots.Get(J);
+        if S.Kind = UNW_AGG then
+          AddLocalPtr(FPtrs.Strings[S.Aux]);
+      end;
+      for J := 0 to R.Ranges.Count - 1 do
+      begin
+        G := R.Ranges.Get(J);
+        if G.Kind = UNW_AGG then
+          AddLocalPtr(FPtrs.Strings[G.Aux]);
+        if (G.Flags and UNW_F_ABS) <> 0 then
+          AddLocalPtr(FPtrs.Strings[G.Loc]);
+      end;
+
+      Bytes := UNW_HDR_SIZE + LocalPtrs.Count * 8 + UNW_ROUTINE_SIZE +
+        R.Slots.Count * UNW_SLOT_SIZE + R.Ranges.Count * UNW_RANGE_SIZE;
+      if R.SymName <> '' then
+        Tag := R.SymName
+      else
+        Tag := 'r' + IntToStr(I);
+
+      W(#9'.section blaise_unwind.' + Tag + ',"aw",@progbits');
+      W(AAlign8);
+      W(#9 + AWord + ' ' + IntToStr(UNW_MAGIC));
+      W(#9 + AWord + ' ' + IntToStr(Bytes));
+      W(#9'.quad ' + R.StartLbl);
+      W(#9 + AWord + ' ' + R.EndLbl + ' - ' + R.StartLbl);
+      W(#9 + AWord + ' 1');
+      W(#9 + AWord + ' ' + IntToStr(LocalPtrs.Count));
+      W(#9 + AWord + ' ' + IntToStr(R.Slots.Count));
+      for J := 0 to LocalPtrs.Count - 1 do
+        W(#9'.quad ' + LocalPtrs.Strings[J]);
+
+      { Single routine record (Start = 0 from Anchor = R.StartLbl) }
+      W(#9 + AWord + ' 0');
+      W(#9 + AWord + ' ' + R.EndLbl + ' - ' + R.StartLbl);
+      W(#9 + AWord + ' ' + R.CovLoLbl + ' - ' + R.StartLbl);
+      W(#9 + AWord + ' ' + R.CovHiLbl + ' - ' + R.StartLbl);
+      W(#9 + AWord + ' 0');
+      W(#9 + AWord + ' 0');
+      W(#9 + AWord + ' ' + IntToStr(R.Slots.Count));
+      W(#9 + AWord + ' ' + IntToStr(R.Ranges.Count));
+
+      for J := 0 to R.Slots.Count - 1 do
+      begin
+        S := R.Slots.Get(J);
+        LocalAux := S.Aux;
+        if S.Kind = UNW_AGG then
+          LocalAux := LocalPtrs.IndexOf(FPtrs.Strings[S.Aux]);
+        W(#9 + AWord + ' ' + IntToStr(S.Loc));
+        W(#9 + AWord + ' ' + IntToStr(S.Kind or (S.Flags shl 8) or
+          (LocalAux shl 16)));
+      end;
+      for J := 0 to R.Ranges.Count - 1 do
+      begin
+        G := R.Ranges.Get(J);
+        LocalLoc := G.Loc;
+        if (G.Flags and UNW_F_ABS) <> 0 then
+          LocalLoc := LocalPtrs.IndexOf(FPtrs.Strings[G.Loc]);
+        LocalAux := G.Aux;
+        if G.Kind = UNW_AGG then
+          LocalAux := LocalPtrs.IndexOf(FPtrs.Strings[G.Aux]);
+        W(#9 + AWord + ' ' + G.LoLbl + ' - ' + R.StartLbl);
+        W(#9 + AWord + ' ' + G.HiLbl + ' - ' + R.StartLbl);
+        W(#9 + AWord + ' ' + IntToStr(LocalLoc));
+        W(#9 + AWord + ' ' + IntToStr(G.Kind or (G.Flags shl 8) or
+          (LocalAux shl 16)));
+      end;
+    end;
+    Result := SB.ToString();
+  finally
+    LocalPtrs.Free();
     SB.Free();
   end;
 end;

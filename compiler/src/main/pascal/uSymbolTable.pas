@@ -413,6 +413,7 @@ type
                                        declaring-class casing, overload '$sig' suffix),
                                        so no call site has to reconstruct it. }
     FHasAbstractMethods:    Boolean; { True when any vtable slot is abstract (no impl) }
+    FIsClosedWorldLeaf:     Boolean; { True when proven no subclass exists in closed world }
     FClassAttributes:       TStringList; { resolved attribute type names e.g. 'ThreadedAttribute' }
     FIsPacked:              Boolean; { True for `packed record` — skip per-field
                                        alignment and tail padding (records only) }
@@ -471,6 +472,8 @@ type
               read FDestroyResolvedEmitName write FDestroyResolvedEmitName;
     property  HasAbstractMethods: Boolean
               read FHasAbstractMethods write FHasAbstractMethods;
+    property  IsClosedWorldLeaf: Boolean
+              read FIsClosedWorldLeaf write FIsClosedWorldLeaf;
   end;
 
   { ------------------------------------------------------------------ }
@@ -1010,6 +1013,9 @@ type
       .bif import.  Lifetime tracks the symbol table; callers do
       not free.  Returns the same pointer for caller convenience. }
     function  OwnImportedDecl(ADecl: TObject): TObject;
+    { Mark non-abstract class types with no known subclasses as closed-world leaves.
+      When AAllowUnitClasses is False, only program-owned classes are marked. }
+    procedure MarkClosedWorldLeafClasses(AAllowUnitClasses: Boolean);
 
     { Convenience type accessors }
     property TypeInteger:  TTypeDesc read FTypeInteger;
@@ -2288,6 +2294,46 @@ begin
   Result.Name        := 'array of ' + TypeKeyName(AElementType);
   Result.ElementType := AElementType;
   FAllTypes.Add(Result);
+end;
+
+procedure TSymbolTable.MarkClosedWorldLeafClasses(AAllowUnitClasses: Boolean);
+var
+  I: Int;
+  Parents: TObjectList;
+  C: TRecordTypeDesc;
+  IsProgLocal: Boolean;
+begin
+  Parents := TObjectList.Create(False);
+  try
+    for I := 0 to FAllTypes.Count - 1 do
+    begin
+      if TObject(FAllTypes.Items[I]) is TRecordTypeDesc then
+      begin
+        C := TRecordTypeDesc(FAllTypes.Items[I]);
+        if C.Kind = tyClass then
+        begin
+          C.IsClosedWorldLeaf := False;
+          if (C.Parent <> nil) and (Parents.IndexOf(C.Parent) < 0) then
+            Parents.Add(C.Parent);
+        end;
+      end;
+    end;
+    for I := 0 to FAllTypes.Count - 1 do
+    begin
+      if TObject(FAllTypes.Items[I]) is TRecordTypeDesc then
+      begin
+        C := TRecordTypeDesc(FAllTypes.Items[I]);
+        if (C.Kind <> tyClass) or C.HasAbstractMethods then Continue;
+        IsProgLocal := (C.OwningUnit = '') or (C.OwningUnit = '<program>') or
+          ((GProgramOwner <> '') and SameText(C.OwningUnit, GProgramOwner));
+        if (not AAllowUnitClasses) and (not IsProgLocal) then Continue;
+        if Parents.IndexOf(C) < 0 then
+          C.IsClosedWorldLeaf := True;
+      end;
+    end;
+  finally
+    Parents.Free();
+  end;
 end;
 
 function TSymbolTable.RegisterGeneric(const AName: string; ATempl: TObject;

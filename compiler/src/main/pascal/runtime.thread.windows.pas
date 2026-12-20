@@ -62,6 +62,7 @@ procedure ReleaseSRWLockExclusive(ALock: Pointer);
 
 function _BlaiseGetMem(Size: Int64): Pointer; external name '_BlaiseGetMem';
 procedure _BlaiseFreeMem(Ptr: Pointer); external name '_BlaiseFreeMem';
+procedure _ArcEnterMultiThreaded; external name '_ArcEnterMultiThreaded';
 
 const
   INFINITE = $FFFFFFFF;
@@ -133,6 +134,7 @@ var
   P: PThreadStart;
   H: Pointer;
 begin
+  _ArcEnterMultiThreaded();
   P := PThreadStart(_BlaiseGetMem(SizeOf(TThreadStart)));
   if P = nil then
     Exit(12);                       { ENOMEM }

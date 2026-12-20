@@ -23,7 +23,8 @@ interface
 uses
   Classes, SysUtils, blaise.testing, uStrCompat,
   uLexer, uParser, uAST, uSymbolTable, uSemantic,
-  blaise.codegen.native, blaise.codegen.target, cp.test.targets, uDebugFacts, cp.test.harness;
+  blaise.codegen.native, blaise.codegen.native.x86_64.opt,
+  blaise.codegen.target, cp.test.targets, uDebugFacts, cp.test.harness;
 
 type
   TNativeOptTests = class(TTestCase)
@@ -57,6 +58,12 @@ type
       and loaded into %xmm0 at the call — never an integer register.  Used
       to fail codegen outright (no float classification at itab sites). }
     procedure TestInterfaceCall_FloatArg_RoutesToXmm;
+    procedure TestBBOpt_RedundantLoadAndDSE;
+    procedure TestBBOpt_ArcNilAndPairElision;
+    procedure TestBBOpt_JumpThreadingAndUnreachable;
+    procedure TestBBOpt_PreservesAddrTakenAndFlags;
+    procedure TestBBOpt_BranchInversionAndFieldFold;
+    procedure TestBBOpt_CmpZeroToTestAndStackForward;
   end;
 
 implementation
@@ -144,8 +151,8 @@ begin
   Region := FuncRegion(GenAsm(Src, TargetX86_64), 'Classify');
   AssertTrue('condition compares against an immediate',
     Pos(#9'cmpl $2, %eax', Region) >= 0);
-  AssertTrue('condition branches with jl directly',
-    Pos(#9'jl ', Region) >= 0);
+  AssertTrue('condition branches directly with jl/jge',
+    (Pos(#9'jl ', Region) >= 0) or (Pos(#9'jge ', Region) >= 0));
   AssertTrue('no setcc materialisation of the condition',
     Pos(#9'setl %al', Region) < 0);
   AssertTrue('no test of a materialised boolean',
@@ -290,6 +297,143 @@ begin
   AssertTrue('itab dispatch emitted', Pos(#9'callq *%r11', Asm_) >= 0);
   AssertTrue('float slot loads into an xmm register',
     Pos(#9'movsd 0(%rsp), %xmm0', Asm_) >= 0);
+end;
+
+procedure TNativeOptTests.TestBBOpt_RedundantLoadAndDSE;
+var
+  Input, Opt: string;
+begin
+  Input :=
+    'F:' + LF +
+    #9'movq $0, -8(%rbp)' + LF +
+    #9'movq $0, -8(%rbp)' + LF +
+    #9'movq %rax, -8(%rbp)' + LF +
+    #9'movq -8(%rbp), %rcx' + LF +
+    #9'movq %rcx, %rdx' + LF +
+    #9'ret' + LF;
+  Opt := OptimizeX86_64FunctionAsm(Input);
+  { First zero-store eliminated by DSE, duplicate zero-store dropped,
+    and reload from -8(%rbp) into %rcx forwarded to register %rax -> %rcx. }
+  AssertTrue('dead zero store eliminated', Pos('movq $0, -8(%rbp)', Opt) < 0);
+  AssertTrue('reload forwarded via register', Pos(#9'movq %rax, %rcx', Opt) >= 0);
+  AssertTrue('memory reload dropped', Pos(#9'movq -8(%rbp), %rcx', Opt) < 0);
+end;
+
+procedure TNativeOptTests.TestBBOpt_ArcNilAndPairElision;
+var
+  Input, Opt: string;
+begin
+  Input :=
+    'G:' + LF +
+    #9'movq $0, -8(%rbp)' + LF +
+    #9'movq -8(%rbp), %rdi' + LF +
+    #9'callq _StringRelease' + LF +
+    #9'movq %rbx, %rdi' + LF +
+    #9'callq _ClassAddRef' + LF +
+    #9'movq %rbx, %rdi' + LF +
+    #9'callq _ClassRelease' + LF +
+    #9'ret' + LF;
+  Opt := OptimizeX86_64FunctionAsm(Input);
+  AssertTrue('nil release call elided', Pos('callq _StringRelease', Opt) < 0);
+  AssertTrue('immediate AddRef cancelled', Pos('callq _ClassAddRef', Opt) < 0);
+  AssertTrue('immediate Release cancelled', Pos('callq _ClassRelease', Opt) < 0);
+end;
+
+procedure TNativeOptTests.TestBBOpt_JumpThreadingAndUnreachable;
+var
+  Input, Opt: string;
+begin
+  Input :=
+    'H:' + LF +
+    #9'je .L1' + LF +
+    #9'jmp .L2' + LF +
+    #9'movq $1, %rax' + LF +
+    '.L2:' + LF +
+    #9'nop' + LF +
+    #9'ret' + LF +
+    '.L1:' + LF +
+    #9'jmp .L3' + LF +
+    '.L3:' + LF +
+    #9'ret' + LF;
+  Opt := OptimizeX86_64FunctionAsm(Input);
+  AssertTrue('conditional jump threaded through .L1 to .L3',
+    Pos(#9'je .L3', Opt) >= 0);
+  AssertTrue('fallthrough jmp .L2 before .L2 removed',
+    Pos(#9'jmp .L2', Opt) < 0);
+  AssertTrue('unreachable mov after jmp removed',
+    Pos('movq $1, %rax', Opt) < 0);
+end;
+
+procedure TNativeOptTests.TestBBOpt_PreservesAddrTakenAndFlags;
+var
+  Input, Opt: string;
+begin
+  Input :=
+    'K:' + LF +
+    #9'leaq -16(%rbp), %rsi' + LF +
+    #9'movq $0, -16(%rbp)' + LF +
+    #9'movq $0, -16(%rbp)' + LF +
+    #9'cmpl $0, %ecx' + LF +
+    #9'movq $0, %rax' + LF +
+    #9'je .Ldone' + LF +
+    '.Ldone:' + LF +
+    #9'ret' + LF;
+  Opt := OptimizeX86_64FunctionAsm(Input);
+  { Addr-taken slot -16(%rbp) must NEVER have DSE or slot-cache applied }
+  AssertTrue('addr-taken slot preserved',
+    Pos(#9'movq $0, -16(%rbp)' + LF + #9'movq $0, -16(%rbp)', Opt) >= 0);
+  { movq $0, %rax right before je must NOT become xorl %eax, %eax (would clobber ZF!) }
+  AssertTrue('EFLAGS before je preserved (no xorl)',
+    Pos(#9'xorl %eax, %eax', Opt) < 0);
+end;
+
+procedure TNativeOptTests.TestBBOpt_BranchInversionAndFieldFold;
+var
+  Input, Opt: string;
+begin
+  Input :=
+    'M:' + LF +
+    #9'cmpl $1, %eax' + LF +
+    #9'je .Lthen1' + LF +
+    #9'jmp .Lelse1' + LF +
+    '.Lthen1:' + LF +
+    #9'movq %rdi, %rcx' + LF +
+    #9'addq $16, %rcx' + LF +
+    #9'movq (%rcx), %rcx' + LF +
+    #9'ret' + LF +
+    '.Lelse1:' + LF +
+    #9'ret' + LF;
+  Opt := OptimizeX86_64FunctionAsm(Input);
+  AssertTrue('conditional branch inverted to jne .Lelse1',
+    Pos(#9'jne .Lelse1', Opt) >= 0);
+  AssertTrue('redundant jmp .Lelse1 removed',
+    Pos(#9'jmp .Lelse1', Opt) < 0);
+  AssertTrue('field offset folded into movq 16(%rcx), %rcx',
+    Pos(#9'movq 16(%rcx), %rcx', Opt) >= 0);
+  AssertTrue('addq $16 removed',
+    Pos('addq $16, %rcx', Opt) < 0);
+end;
+
+procedure TNativeOptTests.TestBBOpt_CmpZeroToTestAndStackForward;
+var
+  Input, Opt: string;
+begin
+  Input :=
+    'N:' + LF +
+    #9'movq %rax, 32(%rsp)' + LF +
+    #9'movq 32(%rsp), %rcx' + LF +
+    #9'cmpq $0, %rcx' + LF +
+    #9'je .Lzero' + LF +
+    #9'movl $1, %eax' + LF +
+    '.Lzero:' + LF +
+    #9'ret' + LF;
+  Opt := OptimizeX86_64FunctionAsm(Input);
+  AssertTrue('Win64 stack staging forwarded to movq %rax, %rcx',
+    Pos(#9'movq %rax, %rcx', Opt) >= 0);
+  AssertTrue('memory reload from 32(%rsp) removed',
+    Pos(#9'movq 32(%rsp), %rcx', Opt) < 0);
+  AssertTrue('cmpq $0 lowered to testq %rcx, %rcx',
+    Pos(#9'testq %rcx, %rcx', Opt) >= 0);
 end;
 
 initialization

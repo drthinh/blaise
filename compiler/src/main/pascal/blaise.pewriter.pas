@@ -4,6 +4,7 @@
   SPDX-License-Identifier: Apache-2.0 WITH Swift-exception
   Licensed under the Apache License v2.0 with Runtime Library Exception.
   See LICENSE file in the project root for full license terms.
+  Modified 2026: Added .rsrc manifest, icon, and Win32 .res merging builders.
 }
 
 unit blaise.pewriter;
@@ -35,6 +36,7 @@ const
   { COFF file-header characteristics }
   PeFileExecutableImage = $0002;
   PeFileLargeAddressAware = $0020;
+  PeFileDll = $2000;
 
   PeMagicPe32Plus = $20B;
 
@@ -59,17 +61,22 @@ const
   { data-directory indices }
   PeDirExport = 0;
   PeDirImport = 1;
+  PeDirResource = 2;
   PeDirException = 3;
   PeDirBaseReloc = 5;
+  PeDirDebug = 6;
   PeDirTls = 9;
   PeDirIat = 12;
   PeDirectoryCount = 16;
+
+  PeDebugTypeCodeView = 2;
 
   { base-relocation entry types }
   PeRelBasedAbsolute = 0;
   PeRelBasedDir64 = 10;
 
   PeDefaultImageBase = $140000000;
+  PeDefaultDllImageBase = $180000000;
   PeSectionAlignment = $1000;
   PeFileAlignment = $200;
   { e_lfanew: the PE signature follows the DOS header and stub }
@@ -90,14 +97,23 @@ type
     Characteristics: Int64;
   end;
 
+  TPdbPublicSym = record
+    Name: string;
+    Offset: Int64;
+  end;
+
   TPeImageWriter = class
   private
     FSections: TList<TPeOutSection>;
     FDirRva: array[0..15] of Int;
     FDirSize: array[0..15] of Int;
+    FDebugSecName: string;
+    FDebugDirOff: Int;
+    FDebugRsdsOff: Int;
     procedure CheckLayout;
   public
     ImageBase: Int64;
+    IsDll: Boolean;
     Subsystem: Int;
     EntryRva: Int;
     StackReserve: Int64;
@@ -112,6 +128,8 @@ type
     procedure AddSection(const AName: string; ARva, AVirtualSize: Int;
       const AData: string; ACharacteristics: Int64);
     procedure SetDirectory(AIndex, ARva, ASize: Int);
+    procedure SetCodeViewDebugInSection(const ASecName: string;
+      ADirOff, ARsdsOff: Int);
     { Serialise the image. }
     function Finish: string;
   end;
@@ -146,6 +164,23 @@ type
     function IatSlotRva(const ADll, ASymbol: string): Int;
   end;
 
+  { Export directory builder for Windows PE32+ DLLs: emits the 40-byte
+    IMAGE_EXPORT_DIRECTORY followed by the Address Table, Name Pointer Table
+    (sorted ASCII case-sensitively for GetProcAddress binary search), Ordinal
+    Table, DLL name and export names. }
+  TPeExportTableBuilder = class
+  private
+    FNames: TList<string>;
+    FRvas: TList<Int>;
+  public
+    DirectorySize: Int;
+    constructor Create;
+    destructor Destroy; override;
+    procedure Add(const ASymbol: string; ARva: Int);
+    function IsEmpty: Boolean;
+    function Build(ABaseRva: Int; const ADllName: string): string;
+  end;
+
 { The size of the headers for an image of ASectionCount sections, rounded up
   to the file alignment. }
 function PeHeadersSize(ASectionCount: Int): Int;
@@ -164,6 +199,26 @@ function BuildBaseRelocs(ARvas: TList<Int>): string;
   included) and each needs a base relocation. }
 function BuildTlsDirectory(AStartVa, AEndVa, AIndexVa, ACallbacksVa: Int64;
   AZeroFill: Int): string;
+
+{ Default Win32 GUI application manifest: ComCtl32 v6 + PerMonitorV2 HiDPI. }
+function DefaultWindowsGuiManifest(): string;
+
+{ Minimal 3-level .rsrc section containing RT_MANIFEST (24), ID=1, Lang=$0409. }
+function BuildManifestResourceSection(ARsrcRva: Int;
+  const AManifestXml: string): string;
+
+{ 3-level Win32 .rsrc section containing optional RT_ICON (3) + RT_GROUP_ICON (14)
+  parsed from a .ico byte buffer, and/or RT_MANIFEST (24) UTF-8 XML. }
+function BuildWindowsResourceSection(ARsrcRva: Int;
+  const AManifestXml, AIcoBytes: string): string;
+
+{ Extended 3-level Win32 .rsrc builder merging a standard Win32 .res byte stream
+  (VERSIONINFO, RCDATA, BITMAP, STRINGTABLE, ICON, etc.) with optional .ico and manifest. }
+function BuildWindowsResourceSectionEx(ARsrcRva: Int;
+  const AManifestXml, AIcoBytes, AResBytes: string): string;
+
+function BuildMinimalPdb70(const AGuid16: string;
+  const ASymbols: array of TPdbPublicSym): string;
 
 implementation
 
@@ -222,7 +277,11 @@ begin
     FDirRva[I] := 0;
     FDirSize[I] := 0;
   end;
+  FDebugSecName := '';
+  FDebugDirOff := -1;
+  FDebugRsdsOff := -1;
   ImageBase := PeDefaultImageBase;
+  IsDll := False;
   Subsystem := PeSubsystemConsole;
   EntryRva := 0;
   StackReserve := 8 * 1024 * 1024;
@@ -268,6 +327,14 @@ begin
       IntToStr(AIndex));
   FDirRva[AIndex] := ARva;
   FDirSize[AIndex] := ASize;
+end;
+
+procedure TPeImageWriter.SetCodeViewDebugInSection(const ASecName: string;
+  ADirOff, ARsdsOff: Int);
+begin
+  FDebugSecName := ASecName;
+  FDebugDirOff := ADirOff;
+  FDebugRsdsOff := ARsdsOff;
 end;
 
 procedure TPeImageWriter.CheckLayout;
@@ -346,7 +413,7 @@ end;
 function TPeImageWriter.Finish: string;
 var
   Buf: TByteBuf;
-  I, N, HdrSize, RawPtr, RawSize, BaseOfCode: Int;
+  I, N, HdrSize, RawPtr, RawSize, BaseOfCode, DebugPtr: Int;
   SizeOfCode, SizeOfInit, SizeOfUninit, SizeOfImage: Int64;
   RawPtrs: array of Int;
   RawSizes: array of Int;
@@ -385,6 +452,10 @@ begin
     if (S.Characteristics and PeScnUninitialisedData) <> 0 then
       SizeOfUninit := SizeOfUninit + PeAlignUp(S.VirtualSize,
         PeFileAlignment);
+    if (FDebugSecName <> '') and (S.Name = FDebugSecName) and
+       (FDebugDirOff >= 0) and (FDebugDirOff + 28 <= Length(S.Data)) and
+       (RawPtrs[I] > 0) then
+      SetDirectory(PeDirDebug, S.VirtualAddress + FDebugDirOff, 28);
   end;
   Last := FSections[N - 1];
   SizeOfImage := PeAlignUp(Last.VirtualAddress + Last.VirtualSize,
@@ -402,7 +473,10 @@ begin
     Buf.PushU32(0);           { PointerToSymbolTable }
     Buf.PushU32(0);           { NumberOfSymbols }
     Buf.PushU16(240);         { SizeOfOptionalHeader }
-    Buf.PushU16(PeFileExecutableImage or PeFileLargeAddressAware);
+    if IsDll then
+      Buf.PushU16(PeFileExecutableImage or PeFileLargeAddressAware or PeFileDll)
+    else
+      Buf.PushU16(PeFileExecutableImage or PeFileLargeAddressAware);
 
     { PE32+ optional header }
     Buf.PushU16(PeMagicPe32Plus);
@@ -462,6 +536,15 @@ begin
       if RawSizes[I] > 0 then
       begin
         Buf.AppendBytes(FSections[I].Data);
+        if (FDebugSecName <> '') and (FSections[I].Name = FDebugSecName) and
+           (FDebugDirOff >= 0) and (FDebugDirOff + 28 <= Length(FSections[I].Data)) then
+        begin
+          DebugPtr := RawPtrs[I] + FDebugRsdsOff;
+          Buf.Bytes[RawPtrs[I] + FDebugDirOff + 24] := DebugPtr and $FF;
+          Buf.Bytes[RawPtrs[I] + FDebugDirOff + 25] := (DebugPtr shr 8) and $FF;
+          Buf.Bytes[RawPtrs[I] + FDebugDirOff + 26] := (DebugPtr shr 16) and $FF;
+          Buf.Bytes[RawPtrs[I] + FDebugDirOff + 27] := (DebugPtr shr 24) and $FF;
+        end;
         Buf.PadTo(RawPtrs[I] + RawSizes[I]);
       end;
     Result := Buf.AsString();
@@ -672,6 +755,102 @@ begin
     raise EPeWriter.Create('no import of ' + ASymbol + ' from ' + ADll);
 end;
 
+{ ---- TPeExportTableBuilder ---- }
+
+constructor TPeExportTableBuilder.Create;
+begin
+  inherited Create();
+  FNames := TList<string>.Create();
+  FRvas := TList<Int>.Create();
+  DirectorySize := 0;
+end;
+
+destructor TPeExportTableBuilder.Destroy;
+begin
+  FRvas.Free();
+  FNames.Free();
+  inherited Destroy();
+end;
+
+procedure TPeExportTableBuilder.Add(const ASymbol: string; ARva: Int);
+var
+  I: Int;
+begin
+  I := 0;
+  while (I < FNames.Count) and (FNames[I] < ASymbol) do
+    Inc(I);
+  if (I < FNames.Count) and (FNames[I] = ASymbol) then
+  begin
+    FRvas[I] := ARva;
+    Exit;
+  end;
+  FNames.Insert(I, ASymbol);
+  FRvas.Insert(I, ARva);
+end;
+
+function TPeExportTableBuilder.IsEmpty: Boolean;
+begin
+  Result := FNames.Count = 0;
+end;
+
+function TPeExportTableBuilder.Build(ABaseRva: Int; const ADllName: string): string;
+var
+  Buf: TByteBuf;
+  I, N, EatOff, EnptOff, EotOff, StrOff, DllNameRva: Int;
+  NameRvas: array of Int;
+begin
+  N := FNames.Count;
+  if N = 0 then
+  begin
+    DirectorySize := 0;
+    Exit('');
+  end;
+  EatOff := 40;
+  EnptOff := EatOff + N * 4;
+  EotOff := EnptOff + N * 4;
+  StrOff := EotOff + N * 2;
+  DllNameRva := ABaseRva + StrOff;
+  StrOff := StrOff + Length(ADllName) + 1;
+  SetLength(NameRvas, N);
+  for I := 0 to N - 1 do
+  begin
+    NameRvas[I] := ABaseRva + StrOff;
+    StrOff := StrOff + Length(FNames[I]) + 1;
+  end;
+  DirectorySize := StrOff;
+
+  Buf := TByteBuf.Create();
+  try
+    Buf.PushU32(0);                       { Characteristics }
+    Buf.PushU32(0);                       { TimeDateStamp }
+    Buf.PushU16(0);                       { MajorVersion }
+    Buf.PushU16(0);                       { MinorVersion }
+    Buf.PushU32(DllNameRva);              { Name }
+    Buf.PushU32(1);                       { Base }
+    Buf.PushU32(N);                       { NumberOfFunctions }
+    Buf.PushU32(N);                       { NumberOfNames }
+    Buf.PushU32(ABaseRva + EatOff);       { AddressOfFunctions }
+    Buf.PushU32(ABaseRva + EnptOff);      { AddressOfNames }
+    Buf.PushU32(ABaseRva + EotOff);       { AddressOfNameOrdinals }
+    for I := 0 to N - 1 do
+      Buf.PushU32(FRvas[I]);
+    for I := 0 to N - 1 do
+      Buf.PushU32(NameRvas[I]);
+    for I := 0 to N - 1 do
+      Buf.PushU16(I);
+    Buf.AppendBytes(ADllName);
+    Buf.PushByte(0);
+    for I := 0 to N - 1 do
+    begin
+      Buf.AppendBytes(FNames[I]);
+      Buf.PushByte(0);
+    end;
+    Result := Buf.AsString();
+  finally
+    Buf.Free();
+  end;
+end;
+
 { ---- base relocations and TLS ---- }
 
 function BuildBaseRelocs(ARvas: TList<Int>): string;
@@ -733,6 +912,522 @@ begin
     Result := Buf.AsString();
   finally
     Buf.Free();
+  end;
+end;
+
+function DefaultWindowsGuiManifest(): string;
+begin
+  Result :=
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'#13#10 +
+    '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">'#13#10 +
+    '  <assemblyIdentity version="1.0.0.0" processorArchitecture="amd64" name="Blaise.Application" type="win32"/>'#13#10 +
+    '  <dependency>'#13#10 +
+    '    <dependentAssembly>'#13#10 +
+    '      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>'#13#10 +
+    '    </dependentAssembly>'#13#10 +
+    '  </dependency>'#13#10 +
+    '  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">'#13#10 +
+    '    <application>'#13#10 +
+    '      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>'#13#10 +
+    '    </application>'#13#10 +
+    '  </compatibility>'#13#10 +
+    '  <application xmlns="urn:schemas-microsoft-com:asm.v3">'#13#10 +
+    '    <windowsSettings>'#13#10 +
+    '      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>'#13#10 +
+    '      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>'#13#10 +
+    '    </windowsSettings>'#13#10 +
+    '  </application>'#13#10 +
+    '</assembly>'#13#10;
+end;
+
+function ReadIcoU16(const S: string; AOff: Int): Int;
+begin
+  Result := Int(StrAt(S, AOff)) or (Int(StrAt(S, AOff + 1)) shl 8);
+end;
+
+function ReadIcoU32(const S: string; AOff: Int): Int64;
+begin
+  Result := Int64(StrAt(S, AOff)) or
+            (Int64(StrAt(S, AOff + 1)) shl 8) or
+            (Int64(StrAt(S, AOff + 2)) shl 16) or
+            (Int64(StrAt(S, AOff + 3)) shl 24);
+end;
+
+procedure PushResDirHeader(ABuf: TByteBuf; AIdCount: Int);
+begin
+  ABuf.PushU32(0);        { Characteristics }
+  ABuf.PushU32(0);        { TimeDateStamp }
+  ABuf.PushU16(0);        { MajorVersion }
+  ABuf.PushU16(0);        { MinorVersion }
+  ABuf.PushU16(0);        { NumberOfNamedEntries }
+  ABuf.PushU16(AIdCount); { NumberOfIdEntries }
+end;
+
+type
+  TResLeafItem = record
+    TypeId: Int;
+    NameId: Int;
+    LangId: Int;
+    CodePage: Int;
+    Data: string;
+    PayloadOff: Int;
+  end;
+
+function BuildWindowsResourceSectionEx(ARsrcRva: Int;
+  const AManifestXml, AIcoBytes, AResBytes: string): string;
+var
+  Items: array of TResLeafItem;
+  ItemCount: Int;
+
+  procedure AddOrReplaceLeaf(ATypeId, ANameId, ALangId, ACodePage: Int;
+    const AData: string);
+  var
+    I: Int;
+  begin
+    for I := 0 to ItemCount - 1 do
+    begin
+      if (Items[I].TypeId = ATypeId) and (Items[I].NameId = ANameId) and
+         (Items[I].LangId = ALangId) then
+      begin
+        Items[I].CodePage := ACodePage;
+        Items[I].Data := AData;
+        Exit;
+      end;
+    end;
+    SetLength(Items, ItemCount + 1);
+    Items[ItemCount].TypeId := ATypeId;
+    Items[ItemCount].NameId := ANameId;
+    Items[ItemCount].LangId := ALangId;
+    Items[ItemCount].CodePage := ACodePage;
+    Items[ItemCount].Data := AData;
+    Items[ItemCount].PayloadOff := 0;
+    Inc(ItemCount);
+  end;
+
+  function HasLeafTypeAndId(ATypeId, ANameId: Int): Boolean;
+  var
+    I: Int;
+  begin
+    for I := 0 to ItemCount - 1 do
+      if (Items[I].TypeId = ATypeId) and (Items[I].NameId = ANameId) then
+        Exit(True);
+    Result := False;
+  end;
+
+var
+  Buf, GrpBuf: TByteBuf;
+  Pos, ResLen, HeaderSz, TypeId, NameId, LangId: Int;
+  DataSz: Int64;
+  MaxIconId, IconCount, I, J: Int;
+  EntryOff, ImgOff, ImgSize: Int64;
+  Tmp: TResLeafItem;
+  TypeCount, NameDirCount, CurOff, DirEntryOff: Int;
+  TypeDirsBase, NameDirsBase, LangDirsBase, DataEntriesBase, PayloadsBase: Int;
+  NameDirIdx, LangDirIdx: Int;
+begin
+  ItemCount := 0;
+  SetLength(Items, 0);
+
+  { 1. Parse optional Win32 32-bit binary .res stream }
+  if AResBytes <> '' then
+  begin
+    ResLen := Length(AResBytes);
+    Pos := 0;
+    while Pos + 8 <= ResLen do
+    begin
+      DataSz := ReadIcoU32(AResBytes, Pos);
+      HeaderSz := Int(ReadIcoU32(AResBytes, Pos + 4));
+      if (HeaderSz < 28) or (Pos + HeaderSz + DataSz > ResLen) then
+        raise EPeWriter.Create('invalid .res resource record header');
+      if (ReadIcoU16(AResBytes, Pos + 8) = $FFFF) and
+         (ReadIcoU16(AResBytes, Pos + 12) = $FFFF) then
+      begin
+        TypeId := ReadIcoU16(AResBytes, Pos + 10);
+        NameId := ReadIcoU16(AResBytes, Pos + 14);
+        if (DataSz > 0) or (TypeId <> 0) or (NameId <> 0) then
+        begin
+          LangId := ReadIcoU16(AResBytes, Pos + HeaderSz - 10);
+          if LangId = 0 then LangId := $0409;
+          if TypeId = 24 then
+            AddOrReplaceLeaf(TypeId, NameId, LangId, 65001, Copy(AResBytes, Pos + HeaderSz, DataSz))
+          else
+            AddOrReplaceLeaf(TypeId, NameId, LangId, 0, Copy(AResBytes, Pos + HeaderSz, DataSz));
+        end;
+      end;
+      Pos := Int(PeAlignUp(Pos + HeaderSz + DataSz, 4));
+    end;
+  end;
+
+  { 2. Merge optional --icon if RT_GROUP_ICON ID=1 is not already in .res }
+  if (AIcoBytes <> '') and (not HasLeafTypeAndId(14, 1)) then
+  begin
+    if Length(AIcoBytes) < 22 then
+      raise EPeWriter.Create('invalid .ico resource: file too short');
+    if (ReadIcoU16(AIcoBytes, 0) <> 0) or (ReadIcoU16(AIcoBytes, 2) <> 1) then
+      raise EPeWriter.Create('invalid .ico resource: expected ICONDIR header (0, 1)');
+    IconCount := ReadIcoU16(AIcoBytes, 4);
+    if (IconCount <= 0) or (Length(AIcoBytes) < 6 + IconCount * 16) then
+      raise EPeWriter.Create('invalid .ico resource: bad icon image count');
+
+    MaxIconId := 0;
+    for I := 0 to ItemCount - 1 do
+      if (Items[I].TypeId = 3) and (Items[I].NameId > MaxIconId) then
+        MaxIconId := Items[I].NameId;
+
+    GrpBuf := TByteBuf.Create();
+    try
+      GrpBuf.PushU16(0);         { idReserved }
+      GrpBuf.PushU16(1);         { idType = icon }
+      GrpBuf.PushU16(IconCount); { idCount }
+      for I := 0 to IconCount - 1 do
+      begin
+        EntryOff := 6 + Int64(I) * 16;
+        ImgSize := ReadIcoU32(AIcoBytes, EntryOff + 8);
+        ImgOff := ReadIcoU32(AIcoBytes, EntryOff + 12);
+        if (ImgSize <= 0) or (ImgOff < 6 + Int64(IconCount) * 16) or
+           (ImgOff + ImgSize > Int64(Length(AIcoBytes))) then
+          raise EPeWriter.Create('invalid .ico resource: image bounds out of range');
+        AddOrReplaceLeaf(3, MaxIconId + I + 1, $0409, 0, Copy(AIcoBytes, ImgOff, ImgSize));
+        GrpBuf.AppendBytes(Copy(AIcoBytes, EntryOff, 12));
+        GrpBuf.PushU16(MaxIconId + I + 1);
+      end;
+      AddOrReplaceLeaf(14, 1, $0409, 0, GrpBuf.AsString());
+    finally
+      GrpBuf.Free();
+    end;
+  end;
+
+  { 3. Merge optional --manifest / GUI default manifest if not already in .res }
+  if (AManifestXml <> '') and (not HasLeafTypeAndId(24, 1)) then
+    AddOrReplaceLeaf(24, 1, $0409, 65001, AManifestXml);
+
+  if ItemCount = 0 then
+    Exit('');
+
+  { 4. Sort ascending by (TypeId, NameId, LangId) as required by PE .rsrc loader }
+  for I := 0 to ItemCount - 2 do
+    for J := I + 1 to ItemCount - 1 do
+      if (Items[J].TypeId < Items[I].TypeId) or
+         ((Items[J].TypeId = Items[I].TypeId) and (Items[J].NameId < Items[I].NameId)) or
+         ((Items[J].TypeId = Items[I].TypeId) and (Items[J].NameId = Items[I].NameId) and
+          (Items[J].LangId < Items[I].LangId)) then
+      begin
+        Tmp := Items[I];
+        Items[I] := Items[J];
+        Items[J] := Tmp;
+      end;
+
+  { 5. Count distinct TypeIds (Level 2 dirs) and distinct (TypeId, NameId) pairs (Level 3 dirs) }
+  TypeCount := 0;
+  NameDirCount := 0;
+  for I := 0 to ItemCount - 1 do
+  begin
+    if (I = 0) or (Items[I].TypeId <> Items[I - 1].TypeId) then
+      Inc(TypeCount);
+    if (I = 0) or (Items[I].TypeId <> Items[I - 1].TypeId) or
+       (Items[I].NameId <> Items[I - 1].NameId) then
+      Inc(NameDirCount);
+  end;
+
+  { 6. Compute section-relative offsets cleanly }
+  TypeDirsBase := 16 + TypeCount * 8;
+  { Each TypeDir has 16 + (number of distinct NameIds in that Type) * 8 bytes.
+    Sum over all types of (NameIds in that Type) equals NameDirCount! }
+  NameDirsBase := TypeDirsBase + TypeCount * 16 + NameDirCount * 8;
+  { Each LangDir has 16 + (number of LangIds in that (Type, Name)) * 8 bytes.
+    Sum over all (Type, Name) pairs equals ItemCount! }
+  LangDirsBase := NameDirsBase + NameDirCount * 16 + ItemCount * 8;
+  DataEntriesBase := LangDirsBase;
+  PayloadsBase := DataEntriesBase + ItemCount * 16;
+
+  CurOff := PayloadsBase;
+  for I := 0 to ItemCount - 1 do
+  begin
+    Items[I].PayloadOff := CurOff;
+    CurOff := Int(PeAlignUp(CurOff + Length(Items[I].Data), 4));
+  end;
+
+  Buf := TByteBuf.Create();
+  try
+    { Level 1: Root directory (sorted TypeId entries) }
+    PushResDirHeader(Buf, TypeCount);
+    CurOff := TypeDirsBase;
+    I := 0;
+    while I < ItemCount do
+    begin
+      { Count distinct NameIds under Items[I].TypeId }
+      NameDirIdx := 0;
+      J := I;
+      while (J < ItemCount) and (Items[J].TypeId = Items[I].TypeId) do
+      begin
+        if (J = I) or (Items[J].NameId <> Items[J - 1].NameId) then
+          Inc(NameDirIdx);
+        Inc(J);
+      end;
+      Buf.PushU32(Items[I].TypeId);
+      Buf.PushU32(Int64($80000000) or CurOff);
+      CurOff := CurOff + 16 + NameDirIdx * 8;
+      I := J;
+    end;
+
+    { Level 2: Name/ID directories (one per distinct TypeId) }
+    CurOff := NameDirsBase;
+    I := 0;
+    while I < ItemCount do
+    begin
+      NameDirIdx := 0;
+      J := I;
+      while (J < ItemCount) and (Items[J].TypeId = Items[I].TypeId) do
+      begin
+        if (J = I) or (Items[J].NameId <> Items[J - 1].NameId) then
+          Inc(NameDirIdx);
+        Inc(J);
+      end;
+      PushResDirHeader(Buf, NameDirIdx);
+      J := I;
+      while (J < ItemCount) and (Items[J].TypeId = Items[I].TypeId) do
+      begin
+        LangDirIdx := J;
+        while (LangDirIdx < ItemCount) and
+              (Items[LangDirIdx].TypeId = Items[I].TypeId) and
+              (Items[LangDirIdx].NameId = Items[J].NameId) do
+          Inc(LangDirIdx);
+        Buf.PushU32(Items[J].NameId);
+        Buf.PushU32(Int64($80000000) or CurOff);
+        CurOff := CurOff + 16 + (LangDirIdx - J) * 8;
+        J := LangDirIdx;
+      end;
+      I := J;
+    end;
+
+    { Level 3: Language directories (one per distinct (TypeId, NameId)) }
+    I := 0;
+    while I < ItemCount do
+    begin
+      J := I;
+      while (J < ItemCount) and (Items[J].TypeId = Items[I].TypeId) and
+            (Items[J].NameId = Items[I].NameId) do
+        Inc(J);
+      PushResDirHeader(Buf, J - I);
+      while I < J do
+      begin
+        Buf.PushU32(Items[I].LangId);
+        DirEntryOff := DataEntriesBase + I * 16;
+        Buf.PushU32(DirEntryOff);
+        Inc(I);
+      end;
+    end;
+
+    { IMAGE_RESOURCE_DATA_ENTRY table }
+    for I := 0 to ItemCount - 1 do
+    begin
+      Buf.PushU32(ARsrcRva + Items[I].PayloadOff);
+      Buf.PushU32(Length(Items[I].Data));
+      Buf.PushU32(Items[I].CodePage);
+      Buf.PushU32(0);
+    end;
+
+    { Payloads, each 4-byte aligned }
+    for I := 0 to ItemCount - 1 do
+    begin
+      Buf.AppendBytes(Items[I].Data);
+      Buf.PadTo(PeAlignUp(Items[I].PayloadOff + Length(Items[I].Data), 4));
+    end;
+
+    Result := Buf.AsString();
+  finally
+    Buf.Free();
+  end;
+end;
+
+function BuildWindowsResourceSection(ARsrcRva: Int;
+  const AManifestXml, AIcoBytes: string): string;
+begin
+  Result := BuildWindowsResourceSectionEx(ARsrcRva, AManifestXml, AIcoBytes, '');
+end;
+
+function BuildManifestResourceSection(ARsrcRva: Int;
+  const AManifestXml: string): string;
+begin
+  Result := BuildWindowsResourceSection(ARsrcRva, AManifestXml, '');
+end;
+
+function BuildMinimalPdb70(const AGuid16: string;
+  const ASymbols: array of TPdbPublicSym): string;
+const
+  MsfPageSize = 4096;
+  MsfMagic = 'Microsoft C/C++ MSF 7.00'#13#10#26'DS'#0#0#0;
+var
+  Streams: array[0..4] of string;
+  StreamPages: array[0..4] of array of Int;
+  Buf, SymBuf, DirBuf: TByteBuf;
+  I, J, PageIdx, DirPages, TotalPages, RecLen, PadBytes, FpmPageCount: Int;
+  GuidBytes, SymName: string;
+begin
+  GuidBytes := AGuid16;
+  while Length(GuidBytes) < 16 do
+    GuidBytes := GuidBytes + #0;
+  if Length(GuidBytes) > 16 then
+    GuidBytes := Copy(GuidBytes, 0, 16);
+
+  Streams[0] := '';
+
+  Buf := TByteBuf.Create();
+  try
+    Buf.PushU32(20000404);    { VC70 version }
+    Buf.PushU32(0);           { deterministic signature }
+    Buf.PushU32(1);           { Age }
+    Buf.AppendBytes(GuidBytes);
+    Buf.PushU32(0);           { Named stream map buffer size }
+    Streams[1] := Buf.AsString();
+  finally
+    Buf.Free();
+  end;
+
+  Buf := TByteBuf.Create();
+  try
+    Buf.PushU32(20040203);    { V80 }
+    Buf.PushU32(56);          { HeaderSize }
+    Buf.PushU32($1000);       { TypeIndexBegin }
+    Buf.PushU32($1000);       { TypeIndexEnd }
+    Buf.PushU32(0);           { TypeRecordBytes }
+    Buf.PushU16($FFFF);       { HashStreamIndex }
+    Buf.PushU16($FFFF);       { HashAuxStreamIndex }
+    Buf.PushU32(4);           { HashKeySize }
+    Buf.PushU32($3FFFF);      { NumHashBuckets }
+    Buf.PushU32(0);
+    Buf.PushU32(0);
+    Buf.PushU32(0);
+    Buf.PushU32(0);
+    Buf.PushU32(0);
+    Buf.PushU32(0);
+    Streams[2] := Buf.AsString();
+  finally
+    Buf.Free();
+  end;
+
+  Buf := TByteBuf.Create();
+  try
+    Buf.PushU32($FFFFFFFF);   { VersionSignature = -1 }
+    Buf.PushU32(19990903);    { VersionHeader = V70 }
+    Buf.PushU32(1);           { Age }
+    Buf.PushU16($FFFF);       { GlobalSymbolStreamIndex }
+    Buf.PushU16(0);           { BuildNumber }
+    Buf.PushU16($FFFF);       { PublicSymbolStreamIndex }
+    Buf.PushU16(0);           { PdbDllVersion }
+    Buf.PushU16(4);           { SymRecordStream = 4 }
+    Buf.PushU16(0);           { PdbDllRbld }
+    Buf.PushU32(0);           { ModInfoSize }
+    Buf.PushU32(0);           { SectionContributionSize }
+    Buf.PushU32(0);           { SectionMapSize }
+    Buf.PushU32(0);           { SourceInfoSize }
+    Buf.PushU32(0);           { TypeServerMapSize }
+    Buf.PushU32(0);           { MFCTypeServerIndex }
+    Buf.PushU32(0);           { OptionalDbgHeaderSize }
+    Buf.PushU32(0);           { ECSubstreamSize }
+    Buf.PushU16(0);           { Flags }
+    Buf.PushU16(PeMachineAmd64);
+    Buf.PushU32(0);           { Padding }
+    Streams[3] := Buf.AsString();
+  finally
+    Buf.Free();
+  end;
+
+  SymBuf := TByteBuf.Create();
+  try
+    for I := 0 to High(ASymbols) do
+    begin
+      SymName := ASymbols[I].Name;
+      if SymName = '' then Continue;
+      RecLen := 2 + 4 + 4 + 2 + Length(SymName) + 1;
+      PadBytes := (4 - ((2 + RecLen) mod 4)) mod 4;
+      SymBuf.PushU16(RecLen + PadBytes);
+      SymBuf.PushU16($110E);  { S_PUB32 }
+      SymBuf.PushU32(2);      { CV_PUBSYMFLAGS_FUNCTION }
+      SymBuf.PushU32(ASymbols[I].Offset);
+      SymBuf.PushU16(1);      { PE section 1 = .text }
+      SymBuf.AppendBytes(SymName);
+      SymBuf.PushByte(0);
+      for J := 1 to PadBytes do
+        SymBuf.PushByte(0);
+    end;
+    Streams[4] := SymBuf.AsString();
+  finally
+    SymBuf.Free();
+  end;
+
+  DirBuf := TByteBuf.Create();
+  try
+    DirBuf.PushU32(5);
+    for I := 0 to 4 do
+      DirBuf.PushU32(Length(Streams[I]));
+    for I := 0 to 4 do
+    begin
+      FpmPageCount := (Length(Streams[I]) + MsfPageSize - 1) div MsfPageSize;
+      SetLength(StreamPages[I], FpmPageCount);
+      for J := 0 to FpmPageCount - 1 do
+        DirBuf.PushU32(0);
+    end;
+    DirPages := (DirBuf.Count + MsfPageSize - 1) div MsfPageSize;
+    if DirPages < 1 then DirPages := 1;
+  finally
+    DirBuf.Free();
+  end;
+
+  PageIdx := 4 + DirPages;
+  for I := 0 to 4 do
+  begin
+    FpmPageCount := Length(StreamPages[I]);
+    for J := 0 to FpmPageCount - 1 do
+    begin
+      StreamPages[I][J] := PageIdx;
+      Inc(PageIdx);
+    end;
+  end;
+  TotalPages := PageIdx;
+
+  DirBuf := TByteBuf.Create();
+  try
+    DirBuf.PushU32(5);
+    for I := 0 to 4 do
+      DirBuf.PushU32(Length(Streams[I]));
+    for I := 0 to 4 do
+      for J := 0 to High(StreamPages[I]) do
+        DirBuf.PushU32(StreamPages[I][J]);
+
+    Buf := TByteBuf.Create();
+    try
+      Buf.AppendBytes(MsfMagic);
+      Buf.PushU32(MsfPageSize);
+      Buf.PushU32(1);
+      Buf.PushU32(TotalPages);
+      Buf.PushU32(DirBuf.Count);
+      Buf.PushU32(0);
+      Buf.PushU32(3);
+      Buf.PadTo(MsfPageSize);
+
+      Buf.PadTo(3 * MsfPageSize);
+
+      for I := 0 to DirPages - 1 do
+        Buf.PushU32(4 + I);
+      Buf.PadTo(4 * MsfPageSize);
+
+      Buf.AppendBytes(DirBuf.AsString());
+      Buf.PadTo((4 + DirPages) * MsfPageSize);
+
+      for I := 0 to 4 do
+        if Length(Streams[I]) > 0 then
+        begin
+          Buf.AppendBytes(Streams[I]);
+          Buf.PadTo(Buf.Count + ((MsfPageSize - (Length(Streams[I]) mod MsfPageSize)) mod MsfPageSize));
+        end;
+
+      Result := Buf.AsString();
+    finally
+      Buf.Free();
+    end;
+  finally
+    DirBuf.Free();
   end;
 end;
 

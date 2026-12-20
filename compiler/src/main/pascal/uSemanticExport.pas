@@ -4,6 +4,7 @@
   SPDX-License-Identifier: Apache-2.0 WITH Swift-exception
   Licensed under the Apache License v2.0 with Runtime Library Exception.
   See LICENSE file in the project root for full license terms.
+  Modified 2026: Export ASrc.ExternalLib in BuildRoutineSig.
 }
 
 { uSemanticExport — produces a self-contained TUnitInterface from a
@@ -50,7 +51,8 @@ uses
   builds, just without semantic-derived fields. }
 function ExportUnitInterface(AUnit:        TUnit;
                              ADeps:        TObjectList;
-                             ASymbolTable: TSymbolTable = nil)
+                             ASymbolTable: TSymbolTable = nil;
+                             AIncludeDocs: Boolean = False)
                              : TUnitInterface;
 
 implementation
@@ -458,10 +460,12 @@ begin
   Result.IsExternal   := ASrc.IsExternal;
   Result.IsVarArgs    := ASrc.IsVarArgs;
   Result.ExternalName := ASrc.ExternalName;
+  Result.ExternalLib  := ASrc.ExternalLib;
   Result.CallingConv  := ASrc.CallingConv;
   Result.ResolvedEmitName := ASrc.ResolvedEmitName;
   Result.IsVirtual    := ASrc.IsVirtual;
   Result.IsOverride   := ASrc.IsOverride;
+  Result.IsAbstract   := ASrc.IsAbstract;
   { Carry static-ness so a cross-unit TypeName.StaticMethod() call resolves —
     VTableSlot alone cannot distinguish a static method from a final
     non-virtual instance method (both are -1). }
@@ -634,8 +638,8 @@ begin
   end;
 end;
 
-{ Pair interface-section inline routines with their impl-side body
-  and stash the cloned Block as a TInlineBody. }
+{ Pair interface-section inline/inlinable leaf routines with their impl-side body
+  and stash the cloned Block as a TInlineBody when safe for cross-unit inlining. }
 procedure ExportInlineBodies(AUnit: TUnit; AIface: TUnitInterface);
 var
   I:        Int;
@@ -647,13 +651,18 @@ begin
   for I := 0 to AUnit.IntfBlock.ProcDecls.Count - 1 do
   begin
     Decl := TMethodDecl(AUnit.IntfBlock.ProcDecls.Items[I]);
-    if not Decl.IsInline then Continue;
+    if Decl.IsOverload then Continue;
     if Decl.TypeParams <> nil then Continue;  { generic handled below }
 
     ImplDecl := FindImplBody(AUnit, Decl.Name);
     if ImplDecl = nil then Continue;
     if ImplDecl.Body = nil then Continue;
+    if ImplDecl.IsOverload then Continue;
+    if ImplDecl.Params.Count <> Decl.Params.Count then Continue;
+    if not (Decl.IsInline or ImplDecl.IsInlineCandidate) then Continue;
+    if not IsCrossUnitInlineSafeDecl(ImplDecl) then Continue;
 
+    ImplDecl.IsCrossUnitInlineSafe := True;
     Body := TInlineBody.Create();
     Body.RoutineName := Decl.Name;
     Body.Block       := CloneBlock(ImplDecl.Body);
@@ -819,11 +828,352 @@ begin
   end;
 end;
 
+{ ----- Debug Documentation Extractor ------------------------------- }
+
+function IsLicenseBlockText(const AStr: string): Boolean;
+begin
+  Result := (Pos('SPDX-License-Identifier', AStr) >= 0) or
+            (Pos('Copyright (c)', AStr) >= 0) or
+            (Pos('Apache-2.0', AStr) >= 0);
+end;
+
+function CleanCommentLine(const ALine: string): string;
+var
+  S: string;
+begin
+  S := Trim(ALine);
+  if Copy(S, 0, 3) = '///' then
+    S := Trim(Copy(S, 3, Length(S) - 3))
+  else if Copy(S, 0, 2) = '//' then
+    S := Trim(Copy(S, 2, Length(S) - 2));
+  Result := S;
+end;
+
+function ExtractTrailingCommentOnLine(const ALine: string): string;
+var
+  I, L, StartIdx: Int;
+  InStr: Boolean;
+  Ch: Int32;
+  Nxt, Rest: string;
+begin
+  Result := '';
+  L := Length(ALine);
+  InStr := False;
+  I := 0;
+  while I < L do
+  begin
+    Ch := ALine[I];
+    if InStr then
+    begin
+      if Ch = Ord('''') then
+      begin
+        if (I + 1 < L) and (ALine[I + 1] = Ord('''')) then Inc(I)
+        else InStr := False;
+      end;
+      Inc(I);
+      Continue;
+    end;
+    if Ch = Ord('''') then
+    begin
+      InStr := True;
+      Inc(I);
+      Continue;
+    end;
+    if (Ch = Ord('/')) and (I + 1 < L) and (ALine[I + 1] = Ord('/')) then
+    begin
+      Rest := Trim(Copy(ALine, I + 2, L - (I + 2)));
+      if (Rest <> '') and (not IsLicenseBlockText(Rest)) then
+        Result := Rest;
+      Exit;
+    end;
+    if Ch = Ord('{') then
+    begin
+      if (I + 1 < L) and (ALine[I + 1] = Ord('$')) then
+      begin
+        while (I < L) and (ALine[I] <> Ord('}')) do Inc(I);
+        Inc(I);
+        Continue;
+      end;
+      Inc(I);
+      StartIdx := I;
+      while (I < L) and (ALine[I] <> Ord('}')) do
+        Inc(I);
+      Nxt := Trim(Copy(ALine, StartIdx, I - StartIdx));
+      if (Nxt <> '') and (not IsLicenseBlockText(Nxt)) then
+        Result := Nxt;
+      Exit;
+    end;
+    Inc(I);
+  end;
+end;
+
+function ExtractPrecedingComment(ALines: TStringList; ADeclLine: Int): string;
+var
+  Idx, Cur: Int;
+  S, Block, LineTxt, Joined: string;
+  Parts: TStringList;
+  InBrace, InParen: Boolean;
+begin
+  Result := '';
+  if (ALines = nil) or (ADeclLine <= 0) then Exit;
+  Idx := ADeclLine - 1; { 1-based ADeclLine -> 0-based index }
+  if Idx >= ALines.Count then Idx := ALines.Count - 1;
+
+  Parts := TStringList.Create();
+  try
+    Cur := Idx - 1;
+    InBrace := False;
+    InParen := False;
+    while Cur >= 0 do
+    begin
+      S := Trim(ALines.Strings[Cur]);
+      if S = '' then
+      begin
+        if not (InBrace or InParen) then Break;
+        Dec(Cur);
+        Continue;
+      end;
+
+      if InBrace then
+      begin
+        if Pos('{$', S) = 0 then Break;
+        if Pos('{', S) >= 0 then
+        begin
+          InBrace := False;
+          LineTxt := Trim(Copy(S, Pos('{', S) + 1, Length(S)));
+          if Pos('}', LineTxt) >= 0 then
+            LineTxt := Trim(Copy(LineTxt, 0, Pos('}', LineTxt)));
+          if LineTxt <> '' then Parts.Insert(0, LineTxt);
+        end
+        else
+          Parts.Insert(0, S);
+        Dec(Cur);
+        Continue;
+      end;
+
+      if InParen then
+      begin
+        if Pos('(*', S) >= 0 then
+        begin
+          InParen := False;
+          LineTxt := Trim(Copy(S, Pos('(*', S) + 2, Length(S)));
+          if Pos('*)', LineTxt) >= 0 then
+            LineTxt := Trim(Copy(LineTxt, 0, Pos('*)', LineTxt)));
+          if LineTxt <> '' then Parts.Insert(0, LineTxt);
+        end
+        else
+          Parts.Insert(0, S);
+        Dec(Cur);
+        Continue;
+      end;
+
+      if Copy(S, 0, 2) = '//' then
+      begin
+        LineTxt := CleanCommentLine(S);
+        if LineTxt <> '' then Parts.Insert(0, LineTxt);
+        Dec(Cur);
+        Continue;
+      end;
+
+      { Trailing or single-line brace comment }
+      if S[Length(S) - 1] = Ord('}') then
+      begin
+        if S[0] = Ord('{') then
+        begin
+          if Copy(S, 0, 2) = '{$' then Break; { skip compiler directive }
+          LineTxt := Trim(Copy(S, 1, Length(S) - 2));
+          if LineTxt <> '' then Parts.Insert(0, LineTxt);
+          Dec(Cur);
+          Continue;
+        end
+        else if Pos('{', S) < 0 then
+        begin
+          InBrace := True;
+          LineTxt := Trim(Copy(S, 0, Length(S) - 1));
+          if LineTxt <> '' then Parts.Insert(0, LineTxt);
+          Dec(Cur);
+          Continue;
+        end;
+      end;
+
+      { Trailing or single-line (* ... *) comment }
+      if (Length(S) >= 2) and (Copy(S, Length(S) - 2, 2) = '*)') then
+      begin
+        if (Length(S) >= 4) and (Copy(S, 0, 2) = '(*') then
+        begin
+          LineTxt := Trim(Copy(S, 2, Length(S) - 4));
+          if LineTxt <> '' then Parts.Insert(0, LineTxt);
+          Dec(Cur);
+          Continue;
+        end
+        else if Pos('(*', S) < 0 then
+        begin
+          InParen := True;
+          LineTxt := Trim(Copy(S, 0, Length(S) - 2));
+          if LineTxt <> '' then Parts.Insert(0, LineTxt);
+          Dec(Cur);
+          Continue;
+        end;
+      end;
+
+      Break;
+    end;
+
+    Block := '';
+    for Cur := 0 to Parts.Count - 1 do
+    begin
+      Joined := Trim(Parts.Strings[Cur]);
+      if Joined = '' then Continue;
+      if Block <> '' then Block := Block + ' ';
+      Block := Block + Joined;
+    end;
+    if (Block <> '') and (not IsLicenseBlockText(Block)) then
+      Result := Block
+    else if (Idx >= 0) and (Idx < ALines.Count) then
+      Result := ExtractTrailingCommentOnLine(ALines.Strings[Idx]);
+  finally
+    Parts.Free();
+  end;
+end;
+
+procedure AppendDocEntry(AIface: TUnitInterface; ALines: TStringList;
+  const AKind, AOwner, ASym, AEmitName: string; ALine: Int; AForceEmit: Boolean);
+var
+  Txt: string;
+  D:   TDocEntry;
+begin
+  Txt := ExtractPrecedingComment(ALines, ALine);
+  if (Txt = '') and (not AForceEmit) then Exit;
+  if (Txt = '') and (ALine <= 0) then Exit;
+  D := TDocEntry.Create();
+  D.Kind       := AKind;
+  D.OwnerName  := AOwner;
+  D.SymbolName := ASym;
+  D.EmitName   := AEmitName;
+  D.Line       := ALine;
+  D.DocText    := Txt;
+  AIface.AddDoc(D);
+end;
+
+procedure ExportMemberDocs(AIface: TUnitInterface; ALines: TStringList;
+  const AOwner: string; AFields, AMethods, AProps: TObjectList);
+var
+  I, J: Int;
+  F: TFieldDecl;
+  M: TMethodDecl;
+  P: TPropertyDecl;
+begin
+  if AFields <> nil then
+    for I := 0 to AFields.Count - 1 do
+    begin
+      F := TFieldDecl(AFields.Items[I]);
+      for J := 0 to F.Names.Count - 1 do
+        AppendDocEntry(AIface, ALines, 'field', AOwner, F.Names.Strings[J], '', F.Line, False);
+    end;
+  if AMethods <> nil then
+    for I := 0 to AMethods.Count - 1 do
+    begin
+      M := TMethodDecl(AMethods.Items[I]);
+      AppendDocEntry(AIface, ALines, 'method', AOwner, M.Name, M.ResolvedEmitName, M.Line, True);
+    end;
+  if AProps <> nil then
+    for I := 0 to AProps.Count - 1 do
+    begin
+      P := TPropertyDecl(AProps.Items[I]);
+      AppendDocEntry(AIface, ALines, 'prop', AOwner, P.Name, '', P.Line, False);
+    end;
+end;
+
+procedure ExportUnitDocs(AUnit: TUnit; AIface: TUnitInterface);
+var
+  SL:   TStringList;
+  I, J: Int;
+  T:    TTypeDecl;
+  C:    TConstDecl;
+  V:    TVarDecl;
+  M:    TMethodDecl;
+  ImplCls, Cl: TClassTypeDef;
+  Rc:   TRecordTypeDef;
+  InD:  TInterfaceTypeDef;
+  GenC: TGenericTypeDef;
+  GenR: TGenericRecordDef;
+begin
+  if (AUnit.SourceFile = '') or (not FileExists(AUnit.SourceFile)) then Exit;
+  SL := TStringList.Create();
+  try
+    SL.LoadFromFile(AUnit.SourceFile);
+    AppendDocEntry(AIface, SL, 'unit', '', AUnit.Name, '', AUnit.Line, True);
+    if AUnit.IntfBlock = nil then Exit;
+
+    for I := 0 to AUnit.IntfBlock.ConstDecls.Count - 1 do
+    begin
+      C := TConstDecl(AUnit.IntfBlock.ConstDecls.Items[I]);
+      AppendDocEntry(AIface, SL, 'const', '', C.Name, C.ResolvedEmitName, C.Line, False);
+    end;
+
+    for I := 0 to AUnit.IntfBlock.Decls.Count - 1 do
+    begin
+      V := TVarDecl(AUnit.IntfBlock.Decls.Items[I]);
+      for J := 0 to V.Names.Count - 1 do
+        AppendDocEntry(AIface, SL, 'var', '', V.Names.Strings[J], '', V.Line, False);
+    end;
+
+    for I := 0 to AUnit.IntfBlock.TypeDecls.Count - 1 do
+    begin
+      T := TTypeDecl(AUnit.IntfBlock.TypeDecls.Items[I]);
+      AppendDocEntry(AIface, SL, 'type', '', T.Name, '', T.Line, True);
+      if T.Def is TClassTypeDef then
+      begin
+        Cl := TClassTypeDef(T.Def);
+        if IsForwardClass(Cl) then
+        begin
+          ImplCls := FindImplClassCompletion(AUnit, T.Name);
+          if ImplCls <> nil then Cl := ImplCls;
+        end;
+        ExportMemberDocs(AIface, SL, T.Name, Cl.Fields, Cl.Methods, Cl.Properties);
+      end
+      else if T.Def is TRecordTypeDef then
+      begin
+        Rc := TRecordTypeDef(T.Def);
+        ExportMemberDocs(AIface, SL, T.Name, Rc.Fields, Rc.Methods, Rc.Properties);
+      end
+      else if T.Def is TInterfaceTypeDef then
+      begin
+        InD := TInterfaceTypeDef(T.Def);
+        ExportMemberDocs(AIface, SL, T.Name, nil, InD.Methods, InD.Properties);
+      end
+      else if T.Def is TGenericTypeDef then
+      begin
+        GenC := TGenericTypeDef(T.Def);
+        if GenC.ClassDef <> nil then
+          ExportMemberDocs(AIface, SL, T.Name, GenC.ClassDef.Fields,
+            GenC.ClassDef.Methods, GenC.ClassDef.Properties);
+      end
+      else if T.Def is TGenericRecordDef then
+      begin
+        GenR := TGenericRecordDef(T.Def);
+        if GenR.RecordDef <> nil then
+          ExportMemberDocs(AIface, SL, T.Name, GenR.RecordDef.Fields,
+            GenR.RecordDef.Methods, GenR.RecordDef.Properties);
+      end;
+    end;
+
+    for I := 0 to AUnit.IntfBlock.ProcDecls.Count - 1 do
+    begin
+      M := TMethodDecl(AUnit.IntfBlock.ProcDecls.Items[I]);
+      AppendDocEntry(AIface, SL, 'routine', '', M.Name, M.ResolvedEmitName, M.Line, True);
+    end;
+  finally
+    SL.Free();
+  end;
+end;
+
 { ----- Top-level ------------------------------------------------- }
 
 function ExportUnitInterface(AUnit:        TUnit;
                              ADeps:        TObjectList;
-                             ASymbolTable: TSymbolTable): TUnitInterface;
+                             ASymbolTable: TSymbolTable;
+                             AIncludeDocs: Boolean): TUnitInterface;
 begin
   Result := TUnitInterface.Create(AUnit.Name);
   Result.SourceFile    := AUnit.SourceFile;
@@ -847,6 +1197,8 @@ begin
 
   ExportInlineBodies (AUnit, Result);
   ExportGenericBodies(AUnit, Result);
+  if AIncludeDocs then
+    ExportUnitDocs(AUnit, Result);
 end;
 
 end.

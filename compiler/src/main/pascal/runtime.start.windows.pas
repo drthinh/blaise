@@ -35,12 +35,7 @@ function main(Argc: Int32; Argv: Pointer): Int32; external name 'main';
 procedure _RunAtExitAndExit(Code: Int32); external name '_RunAtExitAndExit';
 function _sys_write(Fd: Int32; Buf: Pointer; Count: Int64): Int64;
   external name 'write';
-function _BlaiseGetMem(Size: Int64): Pointer; external name '_BlaiseGetMem';
 
-function GetCommandLineW: Pointer; external 'kernel32' name 'GetCommandLineW';
-function WideCharToMultiByte(ACodePage, AFlags: UInt32; AWide: Pointer;
-  AWideCount: Int32; AMulti: Pointer; AMultiSize: Int32; ADefault: Pointer;
-  AUsedDefault: Pointer): Int32; external 'kernel32' name 'WideCharToMultiByte';
 function SetConsoleOutputCP(ACodePage: UInt32): Int32;
   external 'kernel32' name 'SetConsoleOutputCP';
 function SetConsoleCP(ACodePage: UInt32): Int32;
@@ -94,201 +89,75 @@ begin
   Result := PUInt32(Base + PeOff + 24 + 56)^;
 end;
 
-procedure PutStr(const S: string);
+function WriteFaultName(ACode: UInt32): Boolean;
 begin
-  _sys_write(2, PChar(S), Length(S));
-end;
-
-{ AValue as eight hexadecimal digits. }
-function Hex8(AValue: UInt32): string;
-var
-  I, D: Int;
-begin
-  Result := '';
-  for I := 7 downto 0 do
-  begin
-    D := Int((AValue shr (I * 4)) and $F);
-    if D < 10 then
-      Result := Result + Chr(48 + D)
-    else
-      Result := Result + Chr(55 + D);
-  end;
-end;
-
-function FaultName(ACode: UInt32): string;
-begin
+  Result := True;
   case ACode of
-    $C0000005: Result := 'access violation';
-    $C00000FD: Result := 'stack overflow';
-    $C0000094: Result := 'integer division by zero';
-    $C0000095: Result := 'integer overflow';
-    $C000001D: Result := 'illegal instruction';
-    $C0000096: Result := 'privileged instruction';
-    $C000008C: Result := 'array bounds exceeded';
+    $C0000005: _sys_write(2, 'access violation', 16);
+    $C00000FD: _sys_write(2, 'stack overflow', 14);
+    $C0000094: _sys_write(2, 'integer division by zero', 24);
+    $C0000095: _sys_write(2, 'integer overflow', 16);
+    $C000001D: _sys_write(2, 'illegal instruction', 19);
+    $C0000096: _sys_write(2, 'privileged instruction', 22);
+    $C000008C: _sys_write(2, 'array bounds exceeded', 21);
   else
-    Result := '';
+    Result := False;
   end;
 end;
 
 { The fault handler.  Windows calls it with an EXCEPTION_POINTERS, whose
   first field points at the EXCEPTION_RECORD: ExceptionCode at offset 0,
-  ExceptionAddress at offset 16.  It runs before any frame-based handler, so
-  it answers only for faults raised in this image's own code: a DLL may
-  handle its own faults with SEH. }
+  ExceptionAddress at offset 16.  Uses only stack buffers (zero heap/ARC). }
 function FaultHandler(AInfo: Pointer): Int32; cdecl;
 var
   Rec: Pointer;
   Code: UInt32;
   Addr, Base: UInt64;
-  Name: string;
+  Buf: array[0..15] of Byte;
+  I, D: Int;
 begin
   Result := EXCEPTION_CONTINUE_SEARCH;
   Rec := PPointer(AInfo)^;
   Code := PUInt32(Rec)^;
-  Name := FaultName(Code);
-  if Name = '' then Exit;
   Addr := PUInt64(Rec + 16)^;
   Base := UInt64(ImageBase());
   if (Addr < Base) or (Addr >= Base + ImageSize()) then Exit;
-  PutStr('Runtime error: ' + Name + ' (0x' + Hex8(Code) + ')'#13#10);
-  TerminateProcess(GetCurrentProcess(), Code);
-end;
-
-{ Split ALine, UTF-8, by the rules of CommandLineToArgvW into a nil-ended
-  vector of NUL-terminated strings.  The first argument ends at the first
-  space or tab, or at the closing quote when it starts with one.  In the rest,
-  2n backslashes before a quote are n backslashes and the quote opens or
-  closes a quoted run; 2n+1 are n and a literal quote; backslashes before
-  anything else are literal; inside a quoted run "" is a literal quote. }
-procedure SplitCommandLine(ALine: PChar; out AArgc: Int32; out AArgv: Pointer);
-var
-  Len, P, N, K, Count: Int;
-  Args: array of string;
-  Cur: string;
-  InQuote: Boolean;
-  Vec: PPointer;
-  Buf: PChar;
-  I, J: Int;
-begin
-  Len := 0;
-  while ALine[Len] <> #0 do
-    Len := Len + 1;
-  SetLength(Args, 0);
-  P := 0;
-  { the program name }
-  Cur := '';
-  if (Len > 0) and (ALine[0] = '"') then
-  begin
-    P := 1;
-    while (P < Len) and (ALine[P] <> '"') do
-    begin
-      Cur := Cur + Chr(Ord(ALine[P]));
-      P := P + 1;
-    end;
-    if P < Len then P := P + 1;
-  end
+  case Code of
+    $C0000005, $C00000FD, $C0000094, $C0000095,
+    $C000001D, $C0000096, $C000008C: ;
   else
-    while (P < Len) and (ALine[P] <> ' ') and (ALine[P] <> #9) do
-    begin
-      Cur := Cur + Chr(Ord(ALine[P]));
-      P := P + 1;
-    end;
-  SetLength(Args, 1);
-  Args[0] := Cur;
-  { the arguments }
-  while True do
-  begin
-    while (P < Len) and ((ALine[P] = ' ') or (ALine[P] = #9)) do
-      P := P + 1;
-    if P >= Len then Break;
-    Cur := '';
-    InQuote := False;
-    while (P < Len) and (InQuote or ((ALine[P] <> ' ') and (ALine[P] <> #9))) do
-    begin
-      if ALine[P] = '\' then
-      begin
-        N := 0;
-        while (P < Len) and (ALine[P] = '\') do
-        begin
-          N := N + 1;
-          P := P + 1;
-        end;
-        if (P < Len) and (ALine[P] = '"') then
-        begin
-          for K := 1 to N div 2 do
-            Cur := Cur + '\';
-          if N mod 2 = 1 then
-          begin
-            Cur := Cur + '"';
-            P := P + 1;
-          end;
-        end
-        else
-          for K := 1 to N do
-            Cur := Cur + '\';
-      end
-      else if ALine[P] = '"' then
-      begin
-        if InQuote and (P + 1 < Len) and (ALine[P + 1] = '"') then
-        begin
-          Cur := Cur + '"';
-          P := P + 2;
-        end
-        else
-        begin
-          InQuote := not InQuote;
-          P := P + 1;
-        end;
-      end
-      else
-      begin
-        Cur := Cur + Chr(Ord(ALine[P]));
-        P := P + 1;
-      end;
-    end;
-    SetLength(Args, Length(Args) + 1);
-    Args[Length(Args) - 1] := Cur;
+    Exit;
   end;
-  { the C vector: lives as long as the process }
-  Count := Length(Args);
-  Vec := PPointer(_BlaiseGetMem((Count + 1) * SizeOf(Pointer)));
-  for I := 0 to Count - 1 do
+  _sys_write(2, 'Runtime error: ', 15);
+  WriteFaultName(Code);
+  Buf[0] := Ord(' ');
+  Buf[1] := Ord('(');
+  Buf[2] := Ord('0');
+  Buf[3] := Ord('x');
+  for I := 7 downto 0 do
   begin
-    Buf := PChar(_BlaiseGetMem(Length(Args[I]) + 1));
-    for J := 0 to Length(Args[I]) - 1 do
-      Buf[J] := Args[I][J];
-    Buf[Length(Args[I])] := #0;
-    PPointer(Pointer(Vec) + I * SizeOf(Pointer))^ := Buf;
+    D := Int((Code shr (I * 4)) and $F);
+    if D < 10 then
+      Buf[4 + (7 - I)] := Byte(48 + D)
+    else
+      Buf[4 + (7 - I)] := Byte(55 + D);
   end;
-  PPointer(Pointer(Vec) + Count * SizeOf(Pointer))^ := nil;
-  AArgc := Count;
-  AArgv := Vec;
-end;
-
-{ The command line as UTF-8, NUL-terminated. }
-function CommandLineUtf8: PChar;
-var
-  Wide: Pointer;
-  N: Int32;
-begin
-  Wide := GetCommandLineW();
-  N := WideCharToMultiByte(CP_UTF8, 0, Wide, -1, nil, 0, nil, nil);
-  Result := PChar(_BlaiseGetMem(N + 1));
-  WideCharToMultiByte(CP_UTF8, 0, Wide, -1, Result, N, nil, nil);
-  Result[N] := #0;
+  Buf[12] := Ord(')');
+  Buf[13] := 13;
+  Buf[14] := 10;
+  _sys_write(2, @Buf[0], 15);
+  TerminateProcess(GetCurrentProcess(), Code);
 end;
 
 procedure _start; cdecl;
 var
-  Argc: Int32;
-  Argv: Pointer;
   Guarantee: UInt32;
 begin
   SetErrorMode(SEM_FAILCRITICALERRORS or SEM_NOGPFAULTERRORBOX or
     SEM_NOOPENFILEERRORBOX);
   if TlsIndex() <> 0 then
   begin
-    PutStr('Runtime error: the executable''s TLS index is not 0'#13#10);
+    _sys_write(2, 'Runtime error: the executable''s TLS index is not 0'#13#10, 52);
     TerminateProcess(GetCurrentProcess(), 3);
   end;
   SetConsoleOutputCP(CP_UTF8);
@@ -296,8 +165,7 @@ begin
   Guarantee := HANDLER_STACK;
   SetThreadStackGuarantee(@Guarantee);
   AddVectoredExceptionHandler(1, Pointer(@FaultHandler));
-  SplitCommandLine(CommandLineUtf8(), Argc, Argv);
-  _RunAtExitAndExit(main(Argc, Argv));
+  _RunAtExitAndExit(main(0, nil));
 end;
 
 end.

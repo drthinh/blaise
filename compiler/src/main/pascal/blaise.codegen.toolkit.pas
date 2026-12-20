@@ -31,7 +31,7 @@ interface
 
 uses
   SysUtils, Classes, Generics.Collections,
-  blaise.codegen.target, blaise.codegen.native.backend, blaise.linker.elf;
+  blaise.codegen.target, blaise.codegen.native.backend{$IFNDEF WIN64_ONLY}, blaise.linker.elf{$ENDIF};
 
 type
   { The container of a linked image.  The driver dispatches the image link
@@ -45,9 +45,11 @@ type
     function Name: string; virtual; abstract;
     { Construct the native backend for this target.  Caller owns the result. }
     function MakeBackend: TNativeBackend; virtual; abstract;
+    {$IFNDEF WIN64_ONLY}
     { Construct the link target (ELF header facts) for this target, or nil
       when the image is not ELF.  Caller owns the result. }
     function MakeLinkTarget: TLinkTarget; virtual; abstract;
+    {$ENDIF}
     { The container the linker writes for this target. }
     function ImageFormat: TImageFormat; virtual; abstract;
     { The name under which the linked image records a dependency on the
@@ -62,6 +64,7 @@ type
     procedure AddSystemLibDirs(AOut: TStringList); virtual;
   end;
 
+  {$IFNDEF WIN64_ONLY}
   { An x86-64 target with an ELF image and the System V convention: the
     backend uses the System V boundary ABI and ELF local-exec TLS. }
   TSysVElfX86_64Toolkit = class(TTargetToolkit)
@@ -110,6 +113,7 @@ type
     function MakeLinkTarget: TLinkTarget; override;
     function ImageFormat: TImageFormat; override;
   end;
+  {$ENDIF}
 
   { Windows x86_64 -- a PE32+ image linked from ELF objects (design
     decision D2, blaise.linker.pe).  The backend keeps the System V
@@ -119,8 +123,10 @@ type
   public
     function Name: string; override;
     function MakeBackend: TNativeBackend; override;
+    {$IFNDEF WIN64_ONLY}
     { nil: a PE image has no ELF link facts }
     function MakeLinkTarget: TLinkTarget; override;
+    {$ENDIF}
     function ImageFormat: TImageFormat; override;
     { The DLL that exports a library's routines: the C runtime for c and m,
       OpenSSL 3's libssl-3-x64.dll and libcrypto-3-x64.dll for ssl and
@@ -163,8 +169,8 @@ function RegisteredHasNativeBackend(const ATarget: TTargetDesc): Boolean;
 implementation
 
 uses
-  blaise.codegen.native.x86_64, blaise.codegen.native.x86_64.abi,
-  blaise.codegen.native.arm64;
+  blaise.codegen.native.x86_64, blaise.codegen.native.x86_64.abi{$IFNDEF WIN64_ONLY},
+  blaise.codegen.native.arm64{$ENDIF};
 
 { Add ADir to AOut unless it is already listed. }
 procedure AddLibDir(AOut: TStringList; const ADir: string);
@@ -187,6 +193,7 @@ begin
     ' has no ELF library search directories');
 end;
 
+{$IFNDEF WIN64_ONLY}
 { ---- TSysVElfX86_64Toolkit -------------------------------------------- }
 
 function TSysVElfX86_64Toolkit.MakeBackend: TNativeBackend;
@@ -289,6 +296,7 @@ function TMacOSArm64Toolkit.ImageFormat: TImageFormat;
 begin
   Result := ifMachO;
 end;
+{$ENDIF}
 
 { ---- TWindowsX86_64Toolkit ---- }
 
@@ -309,10 +317,12 @@ begin
   Result := B;
 end;
 
+{$IFNDEF WIN64_ONLY}
 function TWindowsX86_64Toolkit.MakeLinkTarget: TLinkTarget;
 begin
   Result := nil;
 end;
+{$ENDIF}
 
 function TWindowsX86_64Toolkit.ImageFormat: TImageFormat;
 begin
@@ -414,9 +424,11 @@ begin
   if GRegistry = nil then
   begin
     R := TTargetRegistry.Create();
+    {$IFNDEF WIN64_ONLY}
     R.Register(TLinuxX86_64Toolkit.Create());
     R.Register(TFreeBSDX86_64Toolkit.Create());
     R.Register(TMacOSArm64Toolkit.Create());
+    {$ENDIF}
     R.Register(TWindowsX86_64Toolkit.Create());
     GRegistry := R;
   end;

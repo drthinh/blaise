@@ -59,10 +59,6 @@ type
     FSsl: Pointer;         { SSL* }
     FRbio: Pointer;        { BIO* memory bio, ciphertext IN  (peer -> us) }
     FWbio: Pointer;        { BIO* memory bio, ciphertext OUT (us   -> peer) }
-    FFd: Int;          { transport socket fd, unretained }
-    FClosed: Boolean;
-    FServer: Boolean;
-    FIoTimeoutMs: Int64;
     { Drain wbio to the socket (FiberSend all pending ciphertext). }
     function FlushOut: Boolean;
     { Read one chunk of ciphertext from the socket into rbio.  Returns >0 on
@@ -72,6 +68,12 @@ type
       after an SSL op, pump the BIOs and return True to retry, False to stop
       (fatal / EOF). }
     function DriveIo(AErr: Int): Boolean;
+  protected
+    FFd: Int;          { transport socket fd, unretained }
+    FClosed: Boolean;
+    FServer: Boolean;
+    FIoTimeoutMs: Int64;
+    constructor CreateBase(AFd: Int; AIsServer: Boolean);
   public
     { Wrap an SSL object (already created + configured by the context) around
       the transport fd.  Creates the two memory BIOs and attaches them. }
@@ -81,19 +83,19 @@ type
     { Complete the TLS handshake (parking the fiber while the network round-trip
       is in flight).  Returns True on success, False on failure (verification
       failure, protocol error, or transport EOF). }
-    function Handshake: Boolean;
+    function Handshake: Boolean; virtual;
 
     { Read up to AMaxBytes of PLAINTEXT.  Returns the bytes read; '' on clean
       close-notify / EOF / error (see Closed). }
-    function Read(AMaxBytes: Int): string;
+    function Read(AMaxBytes: Int): string; virtual;
 
     { Write all of ADATA as plaintext (encrypted on the wire).  Returns True
       when every byte was accepted, False on error / peer close. }
-    function Write(const AData: string): Boolean;
+    function Write(const AData: string): Boolean; virtual;
 
     { Send TLS close-notify (best effort) and free the SSL object.  Idempotent.
       Does NOT close the transport fd. }
-    procedure Close;
+    procedure Close; virtual;
 
     property Fd: Int read FFd;
     property Closed: Boolean read FClosed;
@@ -110,7 +112,9 @@ type
   TTlsContext = class
   private
     FCtx: Pointer;         { SSL_CTX* }
+  protected
     FIsServer: Boolean;
+    constructor CreateBase(AIsServer: Boolean);
   public
     constructor Create(ACtx: Pointer; AIsServer: Boolean);
     destructor Destroy; override;
@@ -119,12 +123,12 @@ type
       hostname-verification check (pass '' to skip SNI/host-match — only sensible
       when the context was created with verification off).  For a server,
       AHostName is ignored. }
-    function NewConn(AFd: Int; const AHostName: string): TTlsConn;
+    function NewConn(AFd: Int; const AHostName: string): TTlsConn; virtual;
 
     { Trust the CA certificate(s) in APemPath for peer verification (client
       contexts).  Use to pin a private/self-signed CA in addition to (or instead
       of) the OS trust store.  Returns True on success. }
-    function TrustCertFile(const APemPath: string): Boolean;
+    function TrustCertFile(const APemPath: string): Boolean; virtual;
 
     property Ctx: Pointer read FCtx;
     property IsServer: Boolean read FIsServer;
@@ -683,6 +687,16 @@ const
   { Ciphertext pump chunk (bytes drained from/into a memory BIO per iteration). }
   PUMP_CHUNK = 16384;
 
+constructor TTlsConn.CreateBase(AFd: Int; AIsServer: Boolean);
+begin
+  FSsl := nil;
+  FRbio := nil;
+  FWbio := nil;
+  FFd := AFd;
+  FServer := AIsServer;
+  FClosed := False;
+end;
+
 constructor TTlsConn.Create(ASsl: Pointer; AFd: Int; AIsServer: Boolean);
 begin
   FSsl := ASsl;
@@ -908,6 +922,12 @@ end;
 { ---------------------------------------------------------------------------
   TTlsContext
   --------------------------------------------------------------------------- }
+
+constructor TTlsContext.CreateBase(AIsServer: Boolean);
+begin
+  FCtx := nil;
+  FIsServer := AIsServer;
+end;
 
 constructor TTlsContext.Create(ACtx: Pointer; AIsServer: Boolean);
 begin

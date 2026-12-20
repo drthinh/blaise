@@ -4,6 +4,7 @@
   SPDX-License-Identifier: Apache-2.0 WITH Swift-exception
   Licensed under the Apache License v2.0 with Runtime Library Exception.
   See LICENSE file in the project root for full license terms.
+  Modified 2026: Added --rc / --res Win32 resource integration, --rtl-lib .a linking, and WIN64_ONLY guards.
 }
 
 unit blaise.codegen.native.driver;
@@ -47,6 +48,11 @@ uses
   binding — see the pre-link probe in LinkViaInternalLinker. }
 function IsCompilerEmittedSymbol(const ASymbol: string): Boolean;
 
+{ Compile/merge a mixed list of Win32 .rc and .res paths into 4-byte-padded
+  compiled .res bytes. Returns '' on success or an error diagnostic. }
+function CompileResListToBytes(AResFiles: TStringList; const ATempPrefix: string;
+  AIconBaseStart: Int; out AOutBytes: string): string;
+
 type
   TNativeBackendDriver = class(TBackendDriver)
   public
@@ -74,8 +80,10 @@ type
     function ValidateOptions(AOpts: TBackendOpts): string; override;
 
   private
+    {$IFNDEF WIN64_ONLY}
     function LinkViaMachOLinker(const AObjFile, AOutputFile: string;
       AOpts: TBackendOpts; AExtraObjects: TStringList): string;
+    {$ENDIF}
     { The PE image (Windows): the program, the RTL and any extra objects,
       ELF relocatables all, linked by blaise.linker.pe. }
     function LinkViaPeLinker(const AObjFile, AOutputFile: string;
@@ -95,13 +103,18 @@ uses
   blaise.codegen.toolkit,
   blaise.codegen.target,
   blaise.assembler.x86_64,
+  {$IFNDEF WIN64_ONLY}
   blaise.assembler.arm64,
+  {$ENDIF}
   blaise.elfreader,
+  {$IFNDEF WIN64_ONLY}
   blaise.linker.elf,
   blaise.linker.macho,
   blaise.linker.macho.dylib,
+  {$ENDIF}
   blaise.linker.pe,
-  blaise.entitlements;
+  blaise.pewriter{$IFNDEF WIN64_ONLY},
+  blaise.entitlements{$ENDIF};
 
 { In-process assembly, keyed on the target CPU: x86-64 text goes to the
   ELF-emitting assembler, arm64 text to the Mach-O-emitting one.  Each
@@ -111,9 +124,11 @@ procedure AssembleForTarget(const AAsmText, AObjFile: string;
 begin
   { AIfaceBytes is Mach-O only — see TBackendOpts.IfaceBytes.  The x86-64/ELF
     path embeds the .bif post-hoc through uElfObject and is handed '' here. }
+  {$IFNDEF WIN64_ONLY}
   if ATarget.CPU = cpuArm64 then
     AssembleArm64ToObject(AAsmText, AObjFile, AIfaceBytes)
   else
+  {$ENDIF}
     AssembleToObject(AAsmText, AObjFile);
 end;
 
@@ -139,6 +154,7 @@ begin
   CG := TCodeGenNative.Create();
   CG.SetTarget(AOpts.Target);
   CG.SetDebugMode(AOpts.DebugMode);
+  CG.SetOptLevel(AOpts.OptLevel);
   CG.SetOpdfMode(AOpts.OPDFEnabled);
   Result := CG;
 end;
@@ -153,6 +169,7 @@ begin
   CG := TCodeGenNative.Create();
   CG.SetTarget(AOpts.Target);
   CG.SetDebugMode(AOpts.DebugMode);
+  CG.SetOptLevel(AOpts.OptLevel);
   CG.SetOpdfMode(AOpts.OPDFEnabled);
   CG.SetSeparateCompile(True);   { suppress per-unit system defs (link collision) }
   Result := CG;
@@ -627,6 +644,7 @@ begin
     end;
 end;
 
+{$IFNDEF WIN64_ONLY}
 function TNativeBackendDriver.LinkViaMachOLinker(
   const AObjFile, AOutputFile: string;
   AOpts: TBackendOpts; AExtraObjects: TStringList): string;
@@ -714,6 +732,65 @@ begin
     RTLObjs.Free();
   end;
 end;
+{$ENDIF}
+
+function CompileResListToBytes(AResFiles: TStringList; const ATempPrefix: string;
+  AIconBaseStart: Int; out AOutBytes: string): string;
+var
+  I, RcIdx, RccRc: Int;
+  Path, Ext, TempRes, RccExe, RccOut, OneRes: string;
+  RcArgs: TStringList;
+begin
+  Result := '';
+  AOutBytes := '';
+  if (AResFiles = nil) or (AResFiles.Count = 0) then Exit;
+  RccExe := '';
+  RcIdx := 0;
+  for I := 0 to AResFiles.Count - 1 do
+  begin
+    Path := AResFiles.Strings[I];
+    if Path = '' then Continue;
+    if not FileExists(Path) then
+      Exit('resource file not found: ' + Path);
+    Ext := LowerCase(ExtractFileExt(Path));
+    if Ext = '.rc' then
+    begin
+      if RccExe = '' then
+      begin
+        RccExe := FindSiblingTool('rcc.exe');
+        if RccExe = '' then
+          Exit('Win32 .rc resource compilation requires rcc.exe beside the compiler binary');
+      end;
+      TempRes := ATempPrefix + '.rc' + IntToStr(RcIdx) + '.tmp.res';
+      RcArgs := TStringList.Create();
+      try
+        RcArgs.Add('--icon-base');
+        RcArgs.Add(IntToStr(AIconBaseStart + RcIdx * 100));
+        RcArgs.Add(Path);
+        RcArgs.Add(TempRes);
+        RccRc := RunProcess(RccExe, RcArgs, RccOut);
+      finally
+        RcArgs.Free();
+      end;
+      if RccRc <> 0 then
+      begin
+        if FileExists(TempRes) then DeleteFile(TempRes);
+        Exit('rcc.exe failed (exit ' + IntToStr(RccRc) + '): ' + RccOut);
+      end;
+      OneRes := ReadWholeFile(TempRes);
+      if FileExists(TempRes) then DeleteFile(TempRes);
+      Inc(RcIdx);
+    end
+    else
+      OneRes := ReadWholeFile(Path);
+    if OneRes <> '' then
+    begin
+      AOutBytes := AOutBytes + OneRes;
+      while (Length(AOutBytes) mod 4) <> 0 do
+        AOutBytes := AOutBytes + #0;
+    end;
+  end;
+end;
 
 function TNativeBackendDriver.LinkViaPeLinker(
   const AObjFile, AOutputFile: string;
@@ -722,8 +799,10 @@ var
   Lk: TPeLinker;
   Toolkit: TTargetToolkit;
   RTLObjs: TStringList;
-  PeLibDirs: TStringList;
-  I: Int;
+  PeLibDirs, AllRes: TStringList;
+  MergedRes: string;
+  I, J: Int;
+  SkipDup: Boolean;
 begin
   Toolkit := ResolveToolkit(AOpts.Target);
   { A PE image binds the system DLLs (kernel32 at least); there is no
@@ -734,9 +813,14 @@ begin
   Result := '';
   RTLObjs := TStringList.Create();
   try
-    Result := Self.EnsureRTLObjects(AOpts, True, False, AExtraObjects, RTLObjs);
+    if AOpts.SharedLib then
+      Result := Self.EnsureRTLObjects(AOpts, False, False, AExtraObjects, RTLObjs)
+    else
+      Result := Self.EnsureRTLObjects(AOpts, True, False, AExtraObjects, RTLObjs);
     if Result <> '' then Exit;
     Lk := TPeLinker.Create();
+    Lk.GcSections := True;
+    Lk.FoldIdentical := Lk.GcSections and (AOpts.OptLevel >= 2) and (not AOpts.NoIcf);
     PeLibDirs := TStringList.Create();
     try
       try
@@ -753,9 +837,78 @@ begin
         if AExtraObjects <> nil then
           for I := 0 to AExtraObjects.Count - 1 do
             Lk.AddObjectFile(AExtraObjects.Strings[I]);
+        if AOpts.StaticLibs <> nil then
+          for I := 0 to AOpts.StaticLibs.Count - 1 do
+            Lk.AddArchive(AOpts.StaticLibs.Strings[I]);
         for I := 0 to RTLObjs.Count - 1 do
-          Lk.AddObjectFile(RTLObjs.Strings[I]);
-        Lk.LinkToFile('_start', AOutputFile);
+        begin
+          if LowerCase(ExtractFileExt(RTLObjs.Strings[I])) = '.a' then
+          begin
+            SkipDup := False;
+            if AOpts.StaticLibs <> nil then
+              for J := 0 to AOpts.StaticLibs.Count - 1 do
+                if SameText(ExpandFileName(AOpts.StaticLibs.Strings[J]),
+                            ExpandFileName(RTLObjs.Strings[I])) then
+                begin
+                  SkipDup := True;
+                  Break;
+                end;
+            if not SkipDup then
+              Lk.AddArchive(RTLObjs.Strings[I]);
+          end
+          else
+            Lk.AddArchiveObjectFile(RTLObjs.Strings[I]);
+        end;
+        if AOpts.GuiSubsystem then
+          Lk.Subsystem := PeSubsystemGui;
+        if AOpts.ManifestFile <> '' then
+          Lk.ManifestXml := ReadWholeFile(AOpts.ManifestFile)
+        else if AOpts.GuiSubsystem and (not AOpts.SharedLib) then
+          Lk.ManifestXml := DefaultWindowsGuiManifest();
+        if AOpts.IconFile <> '' then
+          Lk.IconBytes := ReadWholeFile(AOpts.IconFile)
+        else if not AOpts.SharedLib then
+        begin
+          if AOpts.GuiSubsystem then
+          begin
+            if FindSiblingTool('assets\app_gui.ico') <> '' then
+              Lk.IconBytes := ReadWholeFile(FindSiblingTool('assets\app_gui.ico'))
+            else if FindSiblingTool('assets\app_default.ico') <> '' then
+              Lk.IconBytes := ReadWholeFile(FindSiblingTool('assets\app_default.ico'));
+          end
+          else if AOpts.OptLevel <> 5 then
+          begin
+            if FindSiblingTool('assets\app_console.ico') <> '' then
+              Lk.IconBytes := ReadWholeFile(FindSiblingTool('assets\app_console.ico'))
+            else if FindSiblingTool('assets\app_default.ico') <> '' then
+              Lk.IconBytes := ReadWholeFile(FindSiblingTool('assets\app_default.ico'));
+          end;
+        end;
+        AllRes := TStringList.Create();
+        try
+          if AOpts.ResFiles <> nil then
+            for I := 0 to AOpts.ResFiles.Count - 1 do
+              AllRes.Add(AOpts.ResFiles.Strings[I]);
+          if AOpts.RcFiles <> nil then
+            for I := 0 to AOpts.RcFiles.Count - 1 do
+              AllRes.Add(AOpts.RcFiles.Strings[I]);
+          Result := CompileResListToBytes(AllRes, AOutputFile, 1, MergedRes);
+          if Result <> '' then Exit;
+        finally
+          AllRes.Free();
+        end;
+        if MergedRes <> '' then
+          Lk.ResBytes := MergedRes;
+        if AOpts.DebugPdb and (AOutputFile <> '') then
+          Lk.DebugPdbPath := ChangeFileExt(AOutputFile, '.pdb');
+        if AOpts.SharedLib then
+        begin
+          Lk.IsDll := True;
+          Lk.DllName := ExtractFileName(AOutputFile);
+          Lk.LinkToFile('', AOutputFile);
+        end
+        else
+          Lk.LinkToFile('_start', AOutputFile);
       except
         on E: Exception do
           Result := 'pe linker error [' + Exception(E).ClassName + ']: ' +
@@ -774,9 +927,10 @@ function TNativeBackendDriver.LinkViaInternalLinker(
   const AObjFile, AOutputFile: string;
   AOpts: TBackendOpts; AExtraObjects: TStringList): string;
 var
+  Toolkit: TTargetToolkit;
+  {$IFNDEF WIN64_ONLY}
   Lk: TLinker;
   Obj: TElfObjectFile;
-  Toolkit: TTargetToolkit;
   LinkTarget: TLinkTarget;
   RTLObjs: TStringList;
   LibDirs, Needed, Visited: TStringList;
@@ -787,6 +941,7 @@ var
   HasUserLibs: Boolean;
   Attempt: Int;
   Done: Boolean;
+  {$ENDIF}
 begin
   Result := '';
 
@@ -801,11 +956,16 @@ begin
       TargetName(AOpts.Target));
   { The toolkit names the image container; each container has its own
     linker (same RTL-object machinery).  Only the ELF image is linked below. }
+  {$IFNDEF WIN64_ONLY}
   if Toolkit.ImageFormat() = ifMachO then
     Exit(Self.LinkViaMachOLinker(AObjFile, AOutputFile, AOpts,
       AExtraObjects));
+  {$ENDIF}
   if Toolkit.ImageFormat() = ifPe then
     Exit(Self.LinkViaPeLinker(AObjFile, AOutputFile, AOpts, AExtraObjects));
+  {$IFDEF WIN64_ONLY}
+  Result := 'this Windows-only compiler build targets windows-x86_64 only';
+  {$ELSE}
   LinkTarget := Toolkit.MakeLinkTarget();
   if LinkTarget = nil then
     Exit('internal linker: toolkit ' + Toolkit.Name() +
@@ -883,6 +1043,9 @@ begin
       try
         try
           Lk.SetDynamic(EffDynamic);
+          Lk.GcSections := True;
+          Lk.FoldIdentical := Lk.GcSections and (not AOpts.NoIcf);
+          Lk.Strip := AOpts.Strip;
 
           { Demand-driven shared-library dependencies: one DT_NEEDED per
             bound lib, mapped to its real SONAME (GH #188).  Only a dynamic
@@ -924,6 +1087,9 @@ begin
             Obj := ReadElfObjectFile(RTLObjs.Strings[I]);
             Lk.AddOwnedObject(Obj);
           end;
+          if AOpts.StaticLibs <> nil then
+            for I := 0 to AOpts.StaticLibs.Count - 1 do
+              Lk.AddArchive(AOpts.StaticLibs.Strings[I]);
 
           { Pre-link probe: every strong undefined symbol must resolve.
 
@@ -992,6 +1158,7 @@ begin
     RTLObjs.Free();
     LinkTarget.Free();
   end;
+  {$ENDIF}
 end;
 
 function TNativeBackendDriver.LinkProgram(const AIRFile, AOutputFile: string;

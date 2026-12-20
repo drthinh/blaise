@@ -23,7 +23,7 @@ uses
   uStrCompat,
   uLexer, uParser, uAST,
   uUnitInterface, uUnitInterfaceIO, uIfaceObject, uCompilerId,
-  blaise.codegen.target;
+  blaise.codegen.target, blaise.elfreader;
 
 type
   EUnitNotFound       = class(Exception);
@@ -34,6 +34,10 @@ type
     constructor Create(const ASearchPaths: TStringList;
                        const ADefines: TStringList = nil);
     destructor Destroy; override;
+    { Index members of a static .a archive (packed .o files carrying
+      embedded .blaise.iface sections) so uses clauses resolve without loose
+      .pas or .o files on disk. }
+    procedure AddStaticLib(const APath: string);
     { Returns an owned TObjectList of TUnit in dependency order (leaves
       first).  The caller is responsible for freeing the list.
 
@@ -117,6 +121,8 @@ type
                                            unit also has a finalization one }
     FLinkOnlyLibs:         TStringList;  { (library, owning unit) pairs of }
     FLinkOnlyLibOwners:    TStringList;  { the impl-only deps; parallel lists }
+    FArchiveUnitNames:     TStringList;  { unit stem -> raw .o bytes inside --lib }
+    FArchiveUnitBytes:     TStringList;
     { Sort FPrebuiltIfaces / FPrebuiltObjectPaths so a unit follows every unit
       it uses from EITHER section, so $main calls the inits in an order where
       a unit's dependencies are already initialised.  See the implementation
@@ -137,6 +143,7 @@ type
     { Read the embedded iface section out of an object file and
       reconstitute a TUnitInterface.  Returns nil on failure. }
     function LoadIfaceFromObject(const APath: string): TUnitInterface;
+    function LoadIfaceFromArchive(const AName: string): TUnitInterface;
     function LoadOne(const APath: string): TUnit;
     { True if any interface-use dependency of AIface was taken via the
       source-recompile path (is in FSourceLoadedNames). }
@@ -180,13 +187,24 @@ type
 
 implementation
 
+uses
+  blaise.codegen.driver;
+
 function TUnitLoader.IsBuiltin(const AName: string): Boolean;
 begin
-  Result :=
-    SameText(AName, 'System')   or SameText(AName, 'Windows')   or
-    SameText(AName, 'Unix')     or SameText(AName, 'BaseUnix')  or
-    SameText(AName, 'CThreads') or SameText(AName, 'FGL')       or
-    SameText(AName, 'Types');
+  if SameText(AName, 'System')   or SameText(AName, 'Unix') or
+     SameText(AName, 'BaseUnix') or SameText(AName, 'CThreads') or
+     SameText(AName, 'FGL') then
+    Exit(True);
+  if SameText(AName, 'Windows') or SameText(AName, 'Types') then
+  begin
+    if (FArchiveUnitNames <> nil) and (FArchiveUnitNames.IndexOf(AName) >= 0) then
+      Exit(False);
+    if (LocateObject(AName) <> '') or (Locate(AName) <> '') then
+      Exit(False);
+    Exit(True);
+  end;
+  Result := False;
 end;
 
 function TUnitLoader.LocateWithExt(const AName, AExt: string): string;
@@ -414,32 +432,109 @@ begin
   end;
 end;
 
+function TUnitLoader.LoadIfaceFromArchive(const AName: string): TUnitInterface;
+var
+  Idx: Int;
+  Bytes: string;
+begin
+  Result := nil;
+  if FArchiveUnitNames = nil then Exit;
+  Idx := FArchiveUnitNames.IndexOf(AName);
+  if Idx < 0 then Exit;
+  Bytes := ExtractBifFromElfBytes(FArchiveUnitBytes.Strings[Idx]);
+  if Bytes = '' then Exit;
+  try
+    Result := ReadUnitInterface(Bytes);
+  except
+    on E: Exception do
+      Result := nil;
+  end;
+end;
+
+procedure TUnitLoader.AddStaticLib(const APath: string);
+var
+  Members: TList<TArchiveMember>;
+  I: Int;
+  M: TArchiveMember;
+  Base, Stem: string;
+begin
+  Members := TList<TArchiveMember>.Create();
+  try
+    ReadArchiveFile(APath, Members);
+    for I := 0 to Members.Count - 1 do
+    begin
+      M := Members[I];
+      Base := ExtractFileName(M.Name);
+      if LowerCase(ExtractFileExt(Base)) <> '.o' then Continue;
+      Stem := ChangeFileExt(Base, '');
+      if (Stem = '') or (FArchiveUnitNames.IndexOf(Stem) >= 0) then Continue;
+      FArchiveUnitNames.Add(Stem);
+      FArchiveUnitBytes.Add(M.Data);
+    end;
+  finally
+    for I := 0 to Members.Count - 1 do
+      Members[I].Free();
+    Members.Free();
+  end;
+end;
+
 function TUnitLoader.LoadOne(const APath: string): TUnit;
 var
-  SL: TStringList;
-  L:  TLexer;
+  SL, FrmArgs: TStringList;
+  L, Scan:  TLexer;
   P:  TParser;
+  I: Int;
+  FrmTool, ToolOut: string;
+  Tok: TToken;
 begin
   SL := TStringList.Create();
   try
     SL.LoadFromFile(APath);
-    L := TLexer.Create(SL.Text, APath);
-    { Apply the same -d/--define symbols the main program got, so IFDEF
-      directives resolve consistently across the program and all its units.
-      TLexer.ApplyDefines owns the OS/CPU-replacement rule (a cross --target's
-      symbol must displace the host-seeded one), so the loader, the driver and
-      the cache-staleness hash all go through it and cannot drift. }
-    L.ApplyDefines(FDefines);
+    { Pre-scan $R / $FRM directives so any *.frm generates *_ui.pas before
+      the parser resolves uses clauses, and collect .rc/.res files for the unit. }
+    Scan := TLexer.Create(SL.Text, APath);
+    Scan.DiscoverEmbedsOnly := True;
+    Scan.ApplyDefines(FDefines);
     try
-      P := TParser.Create(L);
+      repeat
+        Tok := Scan.Next();
+      until Tok.Kind = tkEOF;
+      if Scan.FormFiles.Count > 0 then
+      begin
+        FrmTool := FindSiblingTool('frm2pas.exe');
+        if FrmTool = '' then
+          raise Exception.Create('{$R *.frm} requires frm2pas.exe beside the compiler binary');
+        for I := 0 to Scan.FormFiles.Count - 1 do
+        begin
+          if not FileExists(Scan.FormFiles.Strings[I]) then
+            raise Exception.Create('Form file not found: ' + Scan.FormFiles.Strings[I]);
+          FrmArgs := TStringList.Create();
+          try
+            FrmArgs.Add(Scan.FormFiles.Strings[I]);
+            if RunProcess(FrmTool, FrmArgs, ToolOut) <> 0 then
+              raise Exception.Create('frm2pas.exe failed for ' + Scan.FormFiles.Strings[I] + ': ' + ToolOut);
+          finally
+            FrmArgs.Free();
+          end;
+        end;
+      end;
+      L := TLexer.Create(SL.Text, APath);
+      L.ApplyDefines(FDefines);
       try
-        Result := P.ParseUnit();
-        Result.SourceFile := APath;
+        P := TParser.Create(L);
+        try
+          Result := P.ParseUnit();
+          Result.SourceFile := APath;
+          for I := 0 to Scan.ResourceFiles.Count - 1 do
+            Result.ResourceFiles.Add(Scan.ResourceFiles.Strings[I]);
+        finally
+          P.Free();
+        end;
       finally
-        P.Free();
+        L.Free();
       end;
     finally
-      L.Free();
+      Scan.Free();
     end;
   finally
     SL.Free();
@@ -467,13 +562,10 @@ begin
     the normal way, which compiles and links it.  Without source the cache is
     the only option, as before. }
   ObjPath := LocateObject(AName);
-  if ObjPath = '' then
-  begin
-    if Locate(AName) <> '' then
-      LoadLinkOnlyFromSource(AName);
-    Exit;
-  end;
-  Iface := LoadIfaceFromObject(ObjPath);
+  if ObjPath <> '' then
+    Iface := LoadIfaceFromObject(ObjPath)
+  else
+    Iface := LoadIfaceFromArchive(AName);
   if Iface = nil then
   begin
     if Locate(AName) <> '' then
@@ -504,7 +596,7 @@ begin
       LoadLinkOnlyFromSource(AName);
       Exit;
     end;
-    if FLinkOnlyObjects.IndexOf(ObjPath) < 0 then
+    if (ObjPath <> '') and (FLinkOnlyObjects.IndexOf(ObjPath) < 0) then
       FLinkOnlyObjects.Add(ObjPath);
     { Its object is linked, so the libraries it binds must be too. }
     for I := 0 to Iface.LinkLibs.Count - 1 do
@@ -780,8 +872,11 @@ begin
     parsing the .pas. }
   ObjPath := LocateObject(AName);
   if ObjPath <> '' then
+    Iface := LoadIfaceFromObject(ObjPath)
+  else
+    Iface := LoadIfaceFromArchive(AName);
+  if (ObjPath <> '') or (Iface <> nil) then
   begin
-    Iface := LoadIfaceFromObject(ObjPath);
     if Iface <> nil then
     begin
       { Validate before trusting.  Two outcomes:
@@ -966,10 +1061,15 @@ begin
   FLinkOnlyLibs        := TStringList.Create();
   FLinkOnlyLibOwners   := TStringList.Create();
   FLinkOnlySeen.CaseSensitive := False;
+  FArchiveUnitNames    := TStringList.Create();
+  FArchiveUnitNames.CaseSensitive := False;
+  FArchiveUnitBytes    := TStringList.Create();
 end;
 
 destructor TUnitLoader.Destroy;
 begin
+  FArchiveUnitBytes.Free();
+  FArchiveUnitNames.Free();
   FLinkOnlySeen.Free();
   FLinkOnlyLibOwners.Free();
   FLinkOnlyLibs.Free();

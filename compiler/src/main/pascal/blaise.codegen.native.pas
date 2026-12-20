@@ -41,6 +41,7 @@ type
     FTarget:    TTargetDesc;
     FSymTable:  TSymbolTable;
     FDebugMode: Boolean;
+    FOptLevel:  Int;
     FSeparateCompile: Boolean;
     FBackend:   TNativeBackend;
     FDbgFacts:  TDbgFacts;   { owned; created by SetOpdfMode(True) }
@@ -57,6 +58,7 @@ type
     { Separate-compilation (incremental unit) mode: suppress per-unit system
       defs.  Set by the driver's CreateUnitCodeGen before AppendUnit. }
     procedure SetSeparateCompile(AEnabled: Boolean);
+    procedure SetOptLevel(ALevel: Int);
 
     { ICodeGen }
     procedure Generate(AProg: TProgram);
@@ -110,6 +112,7 @@ begin
   MakeTarget(osLinux, cpuX86_64, FTarget);
   FSymTable  := nil;
   FDebugMode := False;
+  FOptLevel  := 2;
   FSeparateCompile := False;
   FBackend   := nil;
   FRequiredLibs := TStringList.Create();  { always empty — native math is inline }
@@ -132,10 +135,18 @@ begin
   FSeparateCompile := AEnabled;
 end;
 
+procedure TCodeGenNative.SetOptLevel(ALevel: Int);
+begin
+  FOptLevel := ALevel;
+  if FBackend <> nil then
+    FBackend.SetOptLevel(ALevel);
+end;
+
 procedure TCodeGenNative.EnsureBackend;
 begin
   if FBackend = nil then
     FBackend := CreateNativeBackend(FTarget);
+  FBackend.SetOptLevel(FOptLevel);
 end;
 
 procedure TCodeGenNative.SetSymbolTable(ASymTable: TSymbolTable);

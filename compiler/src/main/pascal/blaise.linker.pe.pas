@@ -4,6 +4,7 @@
   SPDX-License-Identifier: Apache-2.0 WITH Swift-exception
   Licensed under the Apache License v2.0 with Runtime Library Exception.
   See LICENSE file in the project root for full license terms.
+  Modified 2026: Added PE .rsrc IconBytes and ResBytes merging support.
 }
 
 unit blaise.linker.pe;
@@ -82,6 +83,7 @@ type
   TPeLinker = class
   private
     FObjs: TList<TElfObjectFile>;      { owned }
+    FObjArchive: TList<Boolean>;       { True for lazy/archive RTL objects }
     FStreams: array[0..7] of TByteBuf;  { owned; nil for the NOBITS ones }
     FStreamSize: array[0..7] of Int64;
     FStreamAlign: array[0..7] of Int64;
@@ -91,6 +93,11 @@ type
     FSecFirst: TList<Int>;
     FSecStream: TList<Int>;
     FSecOff: TList<Int64>;
+    FLiveSec: array of Boolean;
+    FHasUnwEdge: array of Boolean;
+    FFoldedSec: array of Boolean;
+    FWantUnwindBounds: Boolean;
+    FCatchAllUnwOff: Int64;
     { global definitions: name -> index into the FDef lists }
     FDefIndex: TDictionary<string, Int>;
     FDefStream: TList<Int>;
@@ -106,6 +113,9 @@ type
     FImpNames: TList<string>;
     FImpIndex: TDictionary<string, Int>;
     FImpTable: TPeImportTableBuilder;
+    FExpTable: TPeExportTableBuilder;
+    FExpTableOff: Int64;
+    FImageBase: Int64;
     FThunkOff: Int64;                  { offset of thunk 0 in .text }
     FBaseRelocs: TList<Int>;
     FHasTls: Boolean;
@@ -117,7 +127,10 @@ type
     FUnwStarts, FUnwEnds: TList<Int64>;
     FXdataOff: Int64;                  { the UNWIND_INFO, in .rdata }
     FPdataOff: Int64;                  { the RUNTIME_FUNCTION entries }
+    FDebugDirOff, FDebugRsdsOff, FRsdsSize: Int64;
+    FPdbGuid: string;
     FTextRva, FRdataRva, FDataRva, FTlsRva, FUnwRva, FOpdfRva: Int64;
+    procedure MarkLiveSections(const AEntrySym: string);
     procedure PlaceSections;
     procedure ReadImportPairs(AObjIdx: Int; AObj: TElfObjectFile;
       ASec: TRdSection);
@@ -143,6 +156,15 @@ type
     { PE subsystem of the image: PeSubsystemConsole (default) or
       PeSubsystemGui. }
     Subsystem: Int;
+    GcSections: Boolean;
+    FoldIdentical: Boolean;
+    IsDll: Boolean;
+    DllName: string;
+    ManifestXml: string;
+    IconBytes: string;
+    ResBytes: string;
+    DebugPdbPath: string;
+    ExportSyms: TStringList;
     DllNameOf: TPeDllNameFunc;
     { Directories holding the DLLs the image imports from, for the export
       check: each import from a DLL found here must be one it exports.  A
@@ -154,6 +176,8 @@ type
     { Takes ownership of AObj. }
     procedure AddObject(AObj: TElfObjectFile);
     procedure AddObjectFile(const APath: string);
+    procedure AddArchiveObjectFile(const APath: string);
+    procedure AddArchive(const APath: string);
     { Link everything into a PE32+ image whose entry point is AEntrySym. }
     function Link(const AEntrySym: string): string;
     procedure LinkToFile(const AEntrySym, AOutPath: string);
@@ -162,7 +186,7 @@ type
 implementation
 
 uses
-  streams, uStrCompat;
+  streams, uStrCompat, blaise.sha256;
 
 const
   stText = 0;
@@ -203,7 +227,7 @@ begin
     Result := stTdata
   else if (N = '.tbss') or StartsWith(N, '.tbss.') then
     Result := stTbss
-  else if N = 'blaise_unwind' then
+  else if (N = 'blaise_unwind') or StartsWith(N, 'blaise_unwind.') then
     Result := stUnwind
   else if N = '.opdf' then
     Result := stOpdf
@@ -224,6 +248,7 @@ var
 begin
   inherited Create();
   FObjs := TList<TElfObjectFile>.Create();
+  FObjArchive := TList<Boolean>.Create();
   for I := 0 to StreamCount - 1 do
   begin
     if IsNoBits(I) then
@@ -247,10 +272,29 @@ begin
   FImpNames := TList<string>.Create();
   FImpIndex := TDictionary<string, Int>.Create();
   FImpTable := TPeImportTableBuilder.Create();
+  FExpTable := TPeExportTableBuilder.Create();
+  FExpTableOff := -1;
+  FImageBase := PeDefaultImageBase;
   FBaseRelocs := TList<Int>.Create();
   FUnwStarts := TList<Int64>.Create();
   FUnwEnds := TList<Int64>.Create();
   Subsystem := PeSubsystemConsole;
+  GcSections := False;
+  FoldIdentical := False;
+  IsDll := False;
+  DllName := '';
+  ManifestXml := '';
+  IconBytes := '';
+  ResBytes := '';
+  DebugPdbPath := '';
+  FDebugDirOff := -1;
+  FDebugRsdsOff := -1;
+  FRsdsSize := 0;
+  FPdbGuid := '';
+  ExportSyms := TStringList.Create();
+  ExportSyms.CaseSensitive := True;
+  FWantUnwindBounds := False;
+  FCatchAllUnwOff := -1;
   DllNameOf := nil;
   LibDirs := nil;
 end;
@@ -262,6 +306,7 @@ begin
   for I := 0 to FObjs.Count - 1 do
     FObjs[I].Free();
   FObjs.Free();
+  FObjArchive.Free();
   for I := 0 to StreamCount - 1 do
     FStreams[I].Free();
   FSecFirst.Free();
@@ -277,6 +322,8 @@ begin
   FImpNames.Free();
   FImpIndex.Free();
   FImpTable.Free();
+  FExpTable.Free();
+  ExportSyms.Free();
   FBaseRelocs.Free();
   FUnwStarts.Free();
   FUnwEnds.Free();
@@ -286,11 +333,40 @@ end;
 procedure TPeLinker.AddObject(AObj: TElfObjectFile);
 begin
   FObjs.Add(AObj);
+  FObjArchive.Add(False);
 end;
 
 procedure TPeLinker.AddObjectFile(const APath: string);
 begin
   AddObject(ReadElfObjectFile(APath));
+end;
+
+procedure TPeLinker.AddArchiveObjectFile(const APath: string);
+begin
+  FObjs.Add(ReadElfObjectFile(APath));
+  FObjArchive.Add(True);
+end;
+
+procedure TPeLinker.AddArchive(const APath: string);
+var
+  Members: TList<TArchiveMember>;
+  M: TArchiveMember;
+  I: Int;
+begin
+  Members := TList<TArchiveMember>.Create();
+  try
+    ReadArchiveFile(APath, Members);
+    for I := 0 to Members.Count - 1 do
+    begin
+      M := Members[I];
+      FObjs.Add(ParseElfObject(M.Data, APath + '(' + M.Name + ')'));
+      FObjArchive.Add(True);
+    end;
+  finally
+    for I := 0 to Members.Count - 1 do
+      Members[I].Free();
+    Members.Free();
+  end;
 end;
 
 function TPeLinker.DllOf(const ALib: string): string;
@@ -343,59 +419,566 @@ begin
   end;
 end;
 
-{ Merge every placed input section into its stream, in input order. }
-procedure TPeLinker.PlaceSections;
+function IsAllocatablePeInputSec(ASec: TRdSection): Boolean;
+begin
+  Result := (ASec.ShType <> SHT_NULL) and (ASec.ShType <> SHT_SYMTAB) and
+    (ASec.ShType <> SHT_STRTAB) and (ASec.ShType <> SHT_RELA) and
+    (ASec.Name <> '.blaise.imports') and ((ASec.Flags and SHF_ALLOC) <> 0);
+end;
+
+procedure TPeLinker.MarkLiveSections(const AEntrySym: string);
 var
-  Oi, Si, St: Int;
+  Oi, Si, Ri, Flat, TotalSecs, TotalRelocs, CurFlat, TargetFlat, QHead: Int;
   Obj: TElfObjectFile;
   Sec: TRdSection;
-  Align, Off: Int64;
+  Sym: TRdSymbol;
+  Rel: TRdReloc;
+  HasArchive, FoundAnchor: Boolean;
+  FlatObj, FlatSec: array of Int;
+  SymDefFlat: TDictionary<string, Int>;
+  SymDefWeak: TDictionary<string, Boolean>;
+  PrevFlat: Int;
+  PrevWeak, IsWeak: Boolean;
+  LiveObj: array of Boolean;
+  ObjQueue, SecQueue: TList<Int>;
+  SymToObj: TDictionary<string, Int>;
+  SymObjWeak: TDictionary<string, Boolean>;
+  FlatRelHead, RelNext, RelIdxArr: array of Int;
+  UnwHead: array of Int;
+  UnwNext, UnwTarget: TList<Int>;
+  EdgeIdx, TargetOi: Int;
+
+  procedure EnqueueSec(AFlat: Int);
+  begin
+    if (AFlat < 0) or (AFlat >= TotalSecs) then Exit;
+    if FLiveSec[AFlat] then Exit;
+    if not IsAllocatablePeInputSec(FObjs[FlatObj[AFlat]].Sections[FlatSec[AFlat]]) then
+      Exit;
+    FLiveSec[AFlat] := True;
+    SecQueue.Add(AFlat);
+  end;
+
+  procedure AddUnwEdge(ATargetFlat, AUnwFlat: Int);
+  var
+    E: Int;
+  begin
+    if (ATargetFlat < 0) or (ATargetFlat >= TotalSecs) then Exit;
+    FHasUnwEdge[ATargetFlat] := True;
+    E := UnwTarget.Count;
+    UnwTarget.Add(AUnwFlat);
+    UnwNext.Add(UnwHead[ATargetFlat]);
+    UnwHead[ATargetFlat] := E;
+  end;
+
+  procedure EnsureAutoDllExports;
+  var
+    Oi2, Si2: Int;
+    O2: TElfObjectFile;
+    Sy2: TRdSymbol;
+    Sn: string;
+  begin
+    if (not IsDll) or (ExportSyms.Count > 0) then Exit;
+    for Oi2 := 0 to FObjs.Count - 1 do
+    begin
+      if FObjArchive[Oi2] then Continue;
+      O2 := FObjs[Oi2];
+      for Si2 := 0 to O2.Symbols.Count - 1 do
+      begin
+        Sy2 := O2.Symbols[Si2];
+        if (Sy2.Bind <> STB_GLOBAL) or (Sy2.SymType <> STT_FUNC) then Continue;
+        Sn := Sy2.Name;
+        if (Sn = '') or (Sy2.Shndx = SHN_UNDEF) or
+           (Sy2.Shndx = SHN_ABS) or (Sy2.Shndx = SHN_COMMON) then Continue;
+        if (StrAt(Sn, 0) = Ord('_')) or (Pos('typeinfo_', Sn) = 0) or
+           (Pos('vtable_', Sn) = 0) or (Pos('itab_', Sn) = 0) or
+           (Pos('impllist_', Sn) = 0) or (Pos('class_', Sn) = 0) then Continue;
+        if (Length(Sn) > 5) and
+           ((Copy(Sn, Length(Sn) - 5, 5) = '_init') or
+            (Copy(Sn, Length(Sn) - 5, 5) = '_fini')) then Continue;
+        if ExportSyms.IndexOf(Sn) < 0 then
+          ExportSyms.Add(Sn);
+      end;
+    end;
+  end;
+
 begin
+  EnsureAutoDllExports();
+  TotalSecs := 0;
+  TotalRelocs := 0;
+  HasArchive := False;
   for Oi := 0 to FObjs.Count - 1 do
   begin
     Obj := FObjs[Oi];
-    FSecFirst.Add(FSecStream.Count);
+    FSecFirst.Add(TotalSecs);
+    TotalSecs := TotalSecs + Obj.Sections.Count;
+    TotalRelocs := TotalRelocs + Obj.Relocs.Count;
+    if FObjArchive[Oi] then
+      HasArchive := True;
     for Si := 0 to Obj.Sections.Count - 1 do
     begin
       Sec := Obj.Sections[Si];
-      St := -1;
-      if (Sec.ShType = SHT_NULL) or (Sec.ShType = SHT_SYMTAB) or
-         (Sec.ShType = SHT_STRTAB) or (Sec.ShType = SHT_RELA) then
-        St := -1
-      else if Sec.Name = '.blaise.imports' then
-        ReadImportPairs(Oi, Obj, Sec)
-      else if (Sec.Flags and SHF_ALLOC) = 0 then
-        { .note.GNU-stack, .comment, the embedded unit interface: nothing
-          the loaded image needs }
-        St := -1
+      if Sec.Name = '.blaise.imports' then
+        ReadImportPairs(Oi, Obj, Sec);
+    end;
+  end;
+
+  SetLength(FLiveSec, TotalSecs);
+  SetLength(FHasUnwEdge, TotalSecs);
+  SetLength(FFoldedSec, TotalSecs);
+  SetLength(FlatObj, TotalSecs);
+  SetLength(FlatSec, TotalSecs);
+  for Oi := 0 to FObjs.Count - 1 do
+  begin
+    Obj := FObjs[Oi];
+    for Si := 0 to Obj.Sections.Count - 1 do
+    begin
+      Flat := FSecFirst[Oi] + Si;
+      FLiveSec[Flat] := False;
+      FHasUnwEdge[Flat] := False;
+      FFoldedSec[Flat] := False;
+      FlatObj[Flat] := Oi;
+      FlatSec[Flat] := Si;
+    end;
+  end;
+  FWantUnwindBounds := False;
+  FCatchAllUnwOff := -1;
+
+  if not GcSections then
+  begin
+    if not HasArchive then
+    begin
+      for Flat := 0 to TotalSecs - 1 do
+        FLiveSec[Flat] := IsAllocatablePeInputSec(
+          FObjs[FlatObj[Flat]].Sections[FlatSec[Flat]]);
+      Exit;
+    end;
+
+    { Selective object-level pulling for archive (RTL) objects }
+    SetLength(LiveObj, FObjs.Count);
+    ObjQueue := TList<Int>.Create();
+    SymToObj := TDictionary<string, Int>.Create();
+    SymObjWeak := TDictionary<string, Boolean>.Create();
+    try
+      for Oi := 0 to FObjs.Count - 1 do
+      begin
+        LiveObj[Oi] := not FObjArchive[Oi];
+        if LiveObj[Oi] then
+          ObjQueue.Add(Oi);
+        Obj := FObjs[Oi];
+        for Si := 0 to Obj.Symbols.Count - 1 do
+        begin
+          Sym := Obj.Symbols[Si];
+          if (Sym.Bind <> STB_GLOBAL) and (Sym.Bind <> STB_WEAK) then Continue;
+          if (Sym.Name = '') or (Sym.Shndx = SHN_UNDEF) or
+             (Sym.Shndx = SHN_COMMON) or (Sym.Shndx = SHN_ABS) then Continue;
+          if not IsAllocatablePeInputSec(Obj.Sections[Sym.Shndx]) then Continue;
+          IsWeak := Sym.Bind = STB_WEAK;
+          if SymToObj.TryGetValue(Sym.Name, PrevFlat) then
+          begin
+            if SymObjWeak.GetItem(Sym.Name) and (not IsWeak) then
+            begin
+              SymToObj.SetItem(Sym.Name, Oi);
+              SymObjWeak.SetItem(Sym.Name, False);
+            end;
+          end
+          else
+          begin
+            SymToObj.Add(Sym.Name, Oi);
+            SymObjWeak.Add(Sym.Name, IsWeak);
+          end;
+        end;
+      end;
+
+      QHead := 0;
+      while QHead < ObjQueue.Count do
+      begin
+        Oi := ObjQueue[QHead];
+        Inc(QHead);
+        Obj := FObjs[Oi];
+        for Ri := 0 to Obj.Relocs.Count - 1 do
+        begin
+          Rel := Obj.Relocs[Ri];
+          if (Rel.TargetSection < 0) or
+             (Rel.TargetSection >= Obj.Sections.Count) then Continue;
+          if not IsAllocatablePeInputSec(Obj.Sections[Rel.TargetSection]) then
+            Continue;
+          Sym := Obj.Symbols[Rel.SymIndex];
+          if Sym.Shndx <> SHN_UNDEF then Continue;
+          if IsSynthName(Sym.Name) then Continue;
+          if ImportOverridesDefinition(Oi, Sym.Name) then Continue;
+          if SymToObj.TryGetValue(Sym.Name, TargetOi) then
+          begin
+            if not LiveObj[TargetOi] then
+            begin
+              LiveObj[TargetOi] := True;
+              ObjQueue.Add(TargetOi);
+            end;
+          end;
+        end;
+      end;
+
+      for Oi := 0 to FObjs.Count - 1 do
+        if LiveObj[Oi] then
+          for Si := 0 to FObjs[Oi].Sections.Count - 1 do
+          begin
+            Flat := FSecFirst[Oi] + Si;
+            FLiveSec[Flat] := IsAllocatablePeInputSec(FObjs[Oi].Sections[Si]);
+          end;
+    finally
+      SymObjWeak.Free();
+      SymToObj.Free();
+      ObjQueue.Free();
+    end;
+    Exit;
+  end;
+
+  { Section-level GC (--gc-sections equivalent) }
+  SymDefFlat := TDictionary<string, Int>.Create();
+  SymDefWeak := TDictionary<string, Boolean>.Create();
+  SecQueue := TList<Int>.Create();
+  UnwNext := TList<Int>.Create();
+  UnwTarget := TList<Int>.Create();
+  try
+    SetLength(FlatRelHead, TotalSecs);
+    SetLength(UnwHead, TotalSecs);
+    for Flat := 0 to TotalSecs - 1 do
+    begin
+      FlatRelHead[Flat] := -1;
+      UnwHead[Flat] := -1;
+    end;
+    SetLength(RelNext, TotalRelocs);
+    SetLength(RelIdxArr, TotalRelocs);
+    Ri := 0;
+    for Oi := 0 to FObjs.Count - 1 do
+    begin
+      Obj := FObjs[Oi];
+      for Si := 0 to Obj.Relocs.Count - 1 do
+      begin
+        Rel := Obj.Relocs[Si];
+        if (Rel.TargetSection >= 0) and
+           (Rel.TargetSection < Obj.Sections.Count) then
+        begin
+          Flat := FSecFirst[Oi] + Rel.TargetSection;
+          RelIdxArr[Ri] := Si;
+          RelNext[Ri] := FlatRelHead[Flat];
+          FlatRelHead[Flat] := Ri;
+        end
+        else
+        begin
+          RelIdxArr[Ri] := -1;
+          RelNext[Ri] := -1;
+        end;
+        Inc(Ri);
+      end;
+    end;
+
+    { Canonical global/weak symbol -> (ObjIdx, SecIdx) }
+    for Oi := 0 to FObjs.Count - 1 do
+    begin
+      Obj := FObjs[Oi];
+      for Si := 0 to Obj.Symbols.Count - 1 do
+      begin
+        Sym := Obj.Symbols[Si];
+        if (Sym.Bind <> STB_GLOBAL) and (Sym.Bind <> STB_WEAK) then Continue;
+        if (Sym.Name = '') or (Sym.Shndx = SHN_UNDEF) or
+           (Sym.Shndx = SHN_COMMON) or (Sym.Shndx = SHN_ABS) then Continue;
+        if Sym.Shndx >= Obj.Sections.Count then Continue;
+        if not IsAllocatablePeInputSec(Obj.Sections[Sym.Shndx]) then Continue;
+        Flat := FSecFirst[Oi] + Sym.Shndx;
+        IsWeak := Sym.Bind = STB_WEAK;
+        if SymDefFlat.TryGetValue(Sym.Name, PrevFlat) then
+        begin
+          PrevWeak := SymDefWeak.GetItem(Sym.Name);
+          if PrevWeak and (not IsWeak) then
+          begin
+            SymDefFlat.SetItem(Sym.Name, Flat);
+            SymDefWeak.SetItem(Sym.Name, False);
+          end;
+        end
+        else
+        begin
+          SymDefFlat.Add(Sym.Name, Flat);
+          SymDefWeak.Add(Sym.Name, IsWeak);
+        end;
+      end;
+    end;
+
+    { Reverse-unwind edges: .text.<Sym> -> blaise_unwind.<Sym> (anchor @ off 8) }
+    for Oi := 0 to FObjs.Count - 1 do
+    begin
+      Obj := FObjs[Oi];
+      for Si := 0 to Obj.Sections.Count - 1 do
+      begin
+        Sec := Obj.Sections[Si];
+        if (Sec.Name <> 'blaise_unwind') and
+           (not StartsWith(Sec.Name, 'blaise_unwind.')) then Continue;
+        Flat := FSecFirst[Oi] + Si;
+        FoundAnchor := False;
+        EdgeIdx := FlatRelHead[Flat];
+        while EdgeIdx >= 0 do
+        begin
+          Rel := Obj.Relocs[RelIdxArr[EdgeIdx]];
+          if Rel.Offset = 8 then
+          begin
+            Sym := Obj.Symbols[Rel.SymIndex];
+            TargetFlat := -1;
+            if (Sym.Shndx <> SHN_UNDEF) and (Sym.Shndx <> SHN_ABS) and
+               (Sym.Shndx <> SHN_COMMON) then
+            begin
+              if (Sym.Bind <> STB_LOCAL) and
+                 SymDefFlat.TryGetValue(Sym.Name, PrevFlat) then
+                TargetFlat := PrevFlat
+              else if Sym.Shndx < Obj.Sections.Count then
+                TargetFlat := FSecFirst[Oi] + Sym.Shndx;
+            end
+            else if (Sym.Shndx = SHN_UNDEF) and
+                    SymDefFlat.TryGetValue(Sym.Name, PrevFlat) then
+              TargetFlat := PrevFlat;
+            if TargetFlat >= 0 then
+            begin
+              AddUnwEdge(TargetFlat, Flat);
+              FoundAnchor := True;
+            end;
+            Break;
+          end;
+          EdgeIdx := RelNext[EdgeIdx];
+        end;
+        { Monolithic fallback if a non-empty unwind block lacks offset-8 anchor }
+        if (not FoundAnchor) and (Sec.Name = 'blaise_unwind') and
+           (Sec.Size > 0) then
+          for TargetOi := 0 to Obj.Sections.Count - 1 do
+            if Obj.Sections[TargetOi].Name = '.text' then
+              AddUnwEdge(FSecFirst[Oi] + TargetOi, Flat);
+      end;
+    end;
+
+    { Seed GC roots: entry symbol, DLL exports, and any .opdf debug sections }
+    if (AEntrySym <> '') and SymDefFlat.TryGetValue(AEntrySym, TargetFlat) then
+      EnqueueSec(TargetFlat);
+    if IsDll then
+      for Si := 0 to ExportSyms.Count - 1 do
+        if SymDefFlat.TryGetValue(ExportSyms[Si], TargetFlat) then
+          EnqueueSec(TargetFlat);
+    for Oi := 0 to FObjs.Count - 1 do
+    begin
+      Obj := FObjs[Oi];
+      for Si := 0 to Obj.Sections.Count - 1 do
+        if Obj.Sections[Si].Name = '.opdf' then
+          EnqueueSec(FSecFirst[Oi] + Si);
+    end;
+
+    { BFS over section relocations and reverse-unwind edges }
+    QHead := 0;
+    while QHead < SecQueue.Count do
+    begin
+      CurFlat := SecQueue[QHead];
+      Inc(QHead);
+      Oi := FlatObj[CurFlat];
+      Obj := FObjs[Oi];
+
+      EdgeIdx := FlatRelHead[CurFlat];
+      while EdgeIdx >= 0 do
+      begin
+        Rel := Obj.Relocs[RelIdxArr[EdgeIdx]];
+        Sym := Obj.Symbols[Rel.SymIndex];
+        if (Sym.Name = '__start_blaise_unwind') or
+           (Sym.Name = '__stop_blaise_unwind') then
+          FWantUnwindBounds := True;
+        if Sym.Shndx <> SHN_ABS then
+        begin
+          if Sym.Shndx <> SHN_UNDEF then
+          begin
+            if (Sym.Bind <> STB_LOCAL) and
+               SymDefFlat.TryGetValue(Sym.Name, TargetFlat) then
+              EnqueueSec(TargetFlat)
+            else if Sym.Shndx < Obj.Sections.Count then
+              EnqueueSec(FSecFirst[Oi] + Sym.Shndx);
+          end
+          else
+          begin
+            if (not IsSynthName(Sym.Name)) and
+               (not ImportOverridesDefinition(Oi, Sym.Name)) and
+               SymDefFlat.TryGetValue(Sym.Name, TargetFlat) then
+              EnqueueSec(TargetFlat);
+          end;
+        end;
+        EdgeIdx := RelNext[EdgeIdx];
+      end;
+
+      EdgeIdx := UnwHead[CurFlat];
+      while EdgeIdx >= 0 do
+      begin
+        EnqueueSec(UnwTarget[EdgeIdx]);
+        EdgeIdx := UnwNext[EdgeIdx];
+      end;
+    end;
+  finally
+    UnwTarget.Free();
+    UnwNext.Free();
+    SecQueue.Free();
+    SymDefWeak.Free();
+    SymDefFlat.Free();
+  end;
+end;
+
+{ Merge every placed input section into its stream, in input order. }
+procedure TPeLinker.PlaceSections;
+var
+  Oi, Si, Ri, St, Flat, CanonFlat: Int;
+  Obj: TElfObjectFile;
+  Sec: TRdSection;
+  Align, Off: Int64;
+  IcfMap: TDictionary<string, Int>;
+  SecRelHead, RelNext: array of Int;
+  IcfKey: string;
+
+  function IsRttiRdataName(const AN: string): Boolean;
+  begin
+    Result := (Pos('typeinfo_', AN) >= 0) or (Pos('vtable_', AN) >= 0) or
+              (Pos('itab_', AN) >= 0) or (Pos('impllist_', AN) >= 0) or
+              (Pos('class_', AN) >= 0);
+  end;
+
+  function BuildPeIcfKey(AObjIdx, ASecIdx, AFlat, AStream: Int;
+    ASec: TRdSection; out AKey: string): Boolean;
+  var
+    O: TElfObjectFile;
+    Ei: Int;
+    Rl: TRdReloc;
+    Sy: TRdSymbol;
+    RelSig, Tag, Lib: string;
+  begin
+    Result := False;
+    AKey := '';
+    if (ASec.Size = 0) or (ASec.AddrAlign > 16) then Exit;
+    if AStream = stText then
+    begin
+      if Pos('.text.', ASec.Name) <> 0 then Exit;
+      if FHasUnwEdge[AFlat] then Exit;
+    end
+    else if AStream = stRdata then
+    begin
+      if (Pos('.rodata.', ASec.Name) <> 0) or IsRttiRdataName(ASec.Name) then Exit;
+    end
+    else
+      Exit;
+
+    O := FObjs[AObjIdx];
+    RelSig := '';
+    Ei := SecRelHead[ASecIdx];
+    while Ei >= 0 do
+    begin
+      Rl := O.Relocs[Ei];
+      Sy := O.Symbols[Rl.SymIndex];
+      if Sy.Bind = STB_LOCAL then
+      begin
+        if (Sy.Shndx = ASecIdx) and (Sy.Shndx <> SHN_UNDEF) and
+           (Sy.Shndx <> SHN_ABS) and (Sy.Shndx <> SHN_COMMON) then
+          Tag := 'L:' + IntToStr(Sy.Value)
+        else
+          Exit;
+      end
+      else if Sy.Shndx = SHN_ABS then
+        Tag := 'A:' + IntToStr(Sy.Value)
       else
       begin
-        St := StreamOfSection(Sec);
-        if St < 0 then
-          raise EPeLinker.Create(Obj.SourceName + ': section ' + Sec.Name +
-            ' has no place in a PE image');
+        if Sy.Name = '' then Exit;
+        if ImportOverridesDefinition(AObjIdx, Sy.Name) and
+           FImportLib.TryGetValue(Sy.Name, Lib) then
+          Tag := 'I:' + DllOf(Lib) + ':' + Sy.Name
+        else
+          Tag := 'G:' + Sy.Name;
       end;
-      if St < 0 then
-      begin
-        FSecStream.Add(-1);
-        FSecOff.Add(0);
-        Continue;
-      end;
-      Align := Sec.AddrAlign;
-      if Align < 1 then
-        Align := 1;
-      if Align > FStreamAlign[St] then
-        FStreamAlign[St] := Align;
-      Off := PeAlignUp(FStreamSize[St], Align);
-      if FStreams[St] <> nil then
-      begin
-        FStreams[St].PadTo(Off);
-        FStreams[St].AppendBytes(Sec.Data);
-      end;
-      FStreamSize[St] := Off + Sec.Size;
-      FSecStream.Add(St);
-      FSecOff.Add(Off);
+      RelSig := RelSig + IntToStr(Rl.Offset) + ':' + IntToStr(Rl.RelocType) +
+        ':' + IntToStr(Rl.Addend) + ':' + Tag + ';';
+      Ei := RelNext[Ei];
     end;
+    AKey := IntToStr(AStream) + ':' + IntToStr(ASec.AddrAlign) + ':' +
+      IntToStr(ASec.Size) + ':' + RelSig + #0 + ASec.Data;
+    Result := True;
+  end;
+
+begin
+  IcfMap := nil;
+  if FoldIdentical then
+    IcfMap := TDictionary<string, Int>.Create();
+  try
+    for Oi := 0 to FObjs.Count - 1 do
+    begin
+      Obj := FObjs[Oi];
+      if FoldIdentical and (Obj.Sections.Count > 0) then
+      begin
+        SetLength(SecRelHead, Obj.Sections.Count);
+        for Si := 0 to Obj.Sections.Count - 1 do
+          SecRelHead[Si] := -1;
+        SetLength(RelNext, Obj.Relocs.Count);
+        for Ri := 0 to Obj.Relocs.Count - 1 do
+        begin
+          Si := Obj.Relocs[Ri].TargetSection;
+          if (Si >= 0) and (Si < Obj.Sections.Count) then
+          begin
+            RelNext[Ri] := SecRelHead[Si];
+            SecRelHead[Si] := Ri;
+          end
+          else
+            RelNext[Ri] := -1;
+        end;
+      end;
+      for Si := 0 to Obj.Sections.Count - 1 do
+      begin
+        Sec := Obj.Sections[Si];
+        Flat := FSecFirst[Oi] + Si;
+        St := -1;
+        if not FLiveSec[Flat] then
+          St := -1
+        else if not IsAllocatablePeInputSec(Sec) then
+          St := -1
+        else
+        begin
+          St := StreamOfSection(Sec);
+          if St < 0 then
+            raise EPeLinker.Create(Obj.SourceName + ': section ' + Sec.Name +
+              ' has no place in a PE image');
+        end;
+        if St < 0 then
+        begin
+          FSecStream.Add(-1);
+          FSecOff.Add(0);
+          Continue;
+        end;
+        if FoldIdentical and BuildPeIcfKey(Oi, Si, Flat, St, Sec, IcfKey) then
+        begin
+          if IcfMap.TryGetValue(IcfKey, CanonFlat) then
+          begin
+            FFoldedSec[Flat] := True;
+            FSecStream.Add(FSecStream[CanonFlat]);
+            FSecOff.Add(FSecOff[CanonFlat]);
+            Continue;
+          end;
+        end
+        else
+          IcfKey := '';
+
+        Align := Sec.AddrAlign;
+        if Align < 1 then
+          Align := 1;
+        if Align > FStreamAlign[St] then
+          FStreamAlign[St] := Align;
+        Off := PeAlignUp(FStreamSize[St], Align);
+        if FStreams[St] <> nil then
+        begin
+          FStreams[St].PadTo(Off);
+          FStreams[St].AppendBytes(Sec.Data);
+        end;
+        FStreamSize[St] := Off + Sec.Size;
+        FSecStream.Add(St);
+        FSecOff.Add(Off);
+        if IcfKey <> '' then
+          IcfMap.Add(IcfKey, Flat);
+      end;
+    end;
+  finally
+    IcfMap.Free();
   end;
 end;
 
@@ -525,6 +1108,7 @@ begin
       for Si := 0 to Obj.Sections.Count - 1 do
       begin
         Flat := FSecFirst[Oi] + Si;
+        if FFoldedSec[Flat] then Continue;
         if FSecStream[Flat] <> stText then Continue;
         Bounds.Add(FSecOff[Flat]);
         Bounds.Add(FSecOff[Flat] + Obj.Sections[Si].Size);
@@ -539,7 +1123,7 @@ begin
         if Sym.SymType <> STT_FUNC then
           Continue;
         Flat := FSecFirst[Oi] + Sym.Shndx;
-        if FSecStream[Flat] <> stText then Continue;
+        if FFoldedSec[Flat] or (FSecStream[Flat] <> stText) then Continue;
         Bounds.Add(FSecOff[Flat] + Sym.Value);
         Starts.Add(FSecOff[Flat] + Sym.Value);
       end;
@@ -655,8 +1239,9 @@ end;
 procedure TPeLinker.Layout;
 var
   I, NumSecs: Int;
-  Imports, Probe: string;
-  Rva: Int64;
+  Imports, ExportsBytes, Probe, DllEffName: string;
+  Rva, ExpRva: Int64;
+  Found: Boolean;
 begin
   { the thunks: placeholders, patched in ApplyRelocations }
   if FImpNames.Count > 0 then
@@ -676,12 +1261,12 @@ begin
   FHasTls := (FStreamSize[stTdata] > 0) or (FStreamSize[stTbss] > 0);
   if FHasTls or FWantTlsIndex then
   begin
-    { the index slot the loader writes, named _tls_index; without TLS it
-      stays 0 }
-    FTlsIndexOff := PeAlignUp(FStreamSize[stData], 8);
-    FStreams[stData].PadTo(FTlsIndexOff);
-    FStreams[stData].PushU64(0);
-    FStreamSize[stData] := FStreams[stData].Count;
+    { the index slot the loader writes, named _tls_index; placed in .bss so
+      it occupies zero raw bytes on disk when no initialised data exists }
+    FTlsIndexOff := PeAlignUp(FStreamSize[stBss], 8);
+    FStreamSize[stBss] := FTlsIndexOff + 8;
+    if FStreamAlign[stBss] < 8 then
+      FStreamAlign[stBss] := 8;
   end;
 
   { the import tables' size does not depend on where they go }
@@ -691,6 +1276,21 @@ begin
     FImpTableOff := PeAlignUp(FStreamSize[stRdata], 8);
     FStreams[stRdata].PadTo(FImpTableOff + Length(Probe));
     FStreamSize[stRdata] := FStreams[stRdata].Count;
+  end;
+  FExpTableOff := -1;
+  DllEffName := DllName;
+  if DllEffName = '' then DllEffName := 'library.dll';
+  if IsDll and (ExportSyms.Count > 0) then
+  begin
+    for I := 0 to ExportSyms.Count - 1 do
+      FExpTable.Add(ExportSyms[I], 0);
+    Probe := FExpTable.Build(0, DllEffName);
+    if Length(Probe) > 0 then
+    begin
+      FExpTableOff := PeAlignUp(FStreamSize[stRdata], 4);
+      FStreams[stRdata].PadTo(FExpTableOff + Length(Probe));
+      FStreamSize[stRdata] := FStreams[stRdata].Count;
+    end;
   end;
   if FHasTls then
   begin
@@ -711,6 +1311,45 @@ begin
     FPdataOff := PeAlignUp(FStreams[stRdata].Count, 4);
     FStreams[stRdata].PadTo(FPdataOff +
       Int64(FUnwStarts.Count) * RuntimeFunctionSize);
+    FStreamSize[stRdata] := FStreams[stRdata].Count;
+  end;
+  if GcSections and FWantUnwindBounds then
+  begin
+    { Trailing 32-byte catch-all BUW1 block covering the entire .text (0
+      routines) so frames without their own blaise_unwind.<sym> block are
+      recognised as Blaise frames rather than aborting the unwind walk. }
+    FCatchAllUnwOff := PeAlignUp(FStreamSize[stUnwind], 8);
+    FStreams[stUnwind].PadTo(FCatchAllUnwOff);
+    FStreams[stUnwind].PushU32(827807042); { 'BUW1' }
+    FStreams[stUnwind].PushU32(32);
+    FStreams[stUnwind].PushU64(0);         { Anchor: patched in ApplyRelocations }
+    FStreams[stUnwind].PushU32(FStreamSize[stText]);
+    FStreams[stUnwind].PushU32(0);         { NRoutines = 0 }
+    FStreams[stUnwind].PushU32(0);         { NPtrs = 0 }
+    FStreams[stUnwind].PushU32(0);         { NSlots = 0 }
+    FStreamSize[stUnwind] := FStreams[stUnwind].Count;
+    if FStreamAlign[stUnwind] < 8 then
+      FStreamAlign[stUnwind] := 8;
+  end;
+  if DebugPdbPath <> '' then
+  begin
+    FPdbGuid := Copy(Sha256(FStreams[stText].AsString() + '|' +
+      ExtractFileName(DebugPdbPath)), 0, 16);
+    FDebugDirOff := PeAlignUp(FStreamSize[stRdata], 4);
+    FStreams[stRdata].PadTo(FDebugDirOff);
+    for I := 0 to 27 do
+      FStreams[stRdata].PushByte(0);
+    FDebugRsdsOff := PeAlignUp(FStreams[stRdata].Count, 4);
+    FStreams[stRdata].PadTo(FDebugRsdsOff);
+    FStreams[stRdata].PushByte($52);
+    FStreams[stRdata].PushByte($53);
+    FStreams[stRdata].PushByte($44);
+    FStreams[stRdata].PushByte($53);
+    FStreams[stRdata].AppendBytes(FPdbGuid);
+    FStreams[stRdata].PushU32(1);
+    FStreams[stRdata].AppendBytes(ExtractFileName(DebugPdbPath));
+    FStreams[stRdata].PushByte(0);
+    FRsdsSize := FStreams[stRdata].Count - FDebugRsdsOff;
     FStreamSize[stRdata] := FStreams[stRdata].Count;
   end;
 
@@ -762,13 +1401,33 @@ begin
     Patch32(stRdata, FPdataOff + Int64(I) * RuntimeFunctionSize + 8,
       FRdataRva + FXdataOff);
   end;
+  if (DebugPdbPath <> '') and (FDebugDirOff >= 0) then
+  begin
+    Patch32(stRdata, FDebugDirOff + 12, PeDebugTypeCodeView);
+    Patch32(stRdata, FDebugDirOff + 16, FRsdsSize);
+    Patch32(stRdata, FDebugDirOff + 20, FRdataRva + FDebugRsdsOff);
+  end;
 
-  { now the import tables can be built where they live }
+  { now the import tables and export table can be built where they live }
   if not FImpTable.IsEmpty() then
   begin
     Imports := FImpTable.Build(FRdataRva + FImpTableOff);
     for I := 0 to Length(Imports) - 1 do
       FStreams[stRdata].Bytes[FImpTableOff + I] := Ord(Imports[I]);
+  end;
+  if FExpTableOff >= 0 then
+  begin
+    for I := 0 to ExportSyms.Count - 1 do
+    begin
+      ExpRva := DefinedRva(ExportSyms[I], Found);
+      if not Found then
+        raise EPeLinker.Create('exported symbol ''' + ExportSyms[I] +
+          ''' is not defined');
+      FExpTable.Add(ExportSyms[I], ExpRva);
+    end;
+    ExportsBytes := FExpTable.Build(FRdataRva + FExpTableOff, DllEffName);
+    for I := 0 to Length(ExportsBytes) - 1 do
+      FStreams[stRdata].Bytes[FExpTableOff + I] := Ord(ExportsBytes[I]);
   end;
 end;
 
@@ -779,7 +1438,7 @@ begin
   else if AName = '__stop_blaise_unwind' then
     Result := FStreamRva[stUnwind] + FStreamSize[stUnwind]
   else if AName = '_tls_index' then
-    Result := FDataRva + FTlsIndexOff
+    Result := FStreamRva[stBss] + FTlsIndexOff
   else
     Result := 0;   { __ImageBase }
 end;
@@ -888,7 +1547,7 @@ begin
       Rel := Obj.Relocs[Ri];
       Flat := FSecFirst[Oi] + Rel.TargetSection;
       St := FSecStream[Flat];
-      if St < 0 then Continue;
+      if (St < 0) or FFoldedSec[Flat] then Continue;
       if IsNoBits(St) then
         raise EPeLinker.Create(Ctx + ': relocation into a NOBITS section');
       Off := FSecOff[Flat] + Rel.Offset;
@@ -912,7 +1571,7 @@ begin
               Patch64(St, Off, S + Rel.Addend)
             else
             begin
-              Patch64(St, Off, PeDefaultImageBase + S + Rel.Addend);
+              Patch64(St, Off, FImageBase + S + Rel.Addend);
               FBaseRelocs.Add(P);
             end;
           end;
@@ -950,41 +1609,72 @@ begin
   if FHasTls then
   begin
     Off := FTlsDirOff;
-    Patch64(stRdata, Off, PeDefaultImageBase + FTlsRva);
+    Patch64(stRdata, Off, FImageBase + FTlsRva);
     { The template covers .tbss as well, materialised as zeros, and the
       zero fill is 0: the loader in Windows 11 on ARM sizes the block from
       the raw data range alone, so .tbss counted only as zero fill left
       threadvars outside the allocation (heap corruption at exit). }
-    Patch64(stRdata, Off + 8, PeDefaultImageBase + FStreamRva[stTbss] +
+    Patch64(stRdata, Off + 8, FImageBase + FStreamRva[stTbss] +
       FStreamSize[stTbss]);
-    Patch64(stRdata, Off + 16, PeDefaultImageBase + FDataRva + FTlsIndexOff);
-    Patch64(stRdata, Off + 24, PeDefaultImageBase + FRdataRva + Off +
+    Patch64(stRdata, Off + 16, FImageBase + FStreamRva[stBss] +
+      FTlsIndexOff);
+    Patch64(stRdata, Off + 24, FImageBase + FRdataRva + Off +
       PeTlsDirectorySize);
     Patch32(stRdata, Off + 32, 0);
     for I := 0 to 3 do
       FBaseRelocs.Add(FRdataRva + Off + I * 8);
+  end;
+  if FCatchAllUnwOff >= 0 then
+  begin
+    Patch64(stUnwind, FCatchAllUnwOff + 8, FImageBase + FTextRva);
+    FBaseRelocs.Add(FUnwRva + FCatchAllUnwOff + 8);
   end;
 end;
 
 function TPeLinker.Link(const AEntrySym: string): string;
 var
   W: TPeImageWriter;
-  Found: Boolean;
+  Found, ObjLive: Boolean;
   Entry, RelocRva: Int64;
-  Relocs: string;
+  Relocs, RsrcBytes, MergedRes: string;
+  Oi, Si: Int;
+  Obj: TElfObjectFile;
+  Sec: TRdSection;
 begin
+  if IsDll then
+    FImageBase := PeDefaultDllImageBase
+  else
+    FImageBase := PeDefaultImageBase;
+  MarkLiveSections(AEntrySym);
   PlaceSections();
   CollectDefinitions();
   CollectImports();
   CheckImportsExported();
   Layout();
   ApplyRelocations();
-  Entry := DefinedRva(AEntrySym, Found);
-  if not Found then
-    raise EPeLinker.Create('entry symbol ' + AEntrySym + ' is not defined');
+  if AEntrySym <> '' then
+  begin
+    Entry := DefinedRva(AEntrySym, Found);
+    if not Found then
+    begin
+      if IsDll then
+        Entry := 0
+      else
+        raise EPeLinker.Create('entry symbol ' + AEntrySym + ' is not defined');
+    end;
+  end
+  else
+  begin
+    if IsDll then
+      Entry := 0
+    else
+      raise EPeLinker.Create('entry symbol must be specified');
+  end;
 
   W := TPeImageWriter.Create();
   try
+    W.ImageBase := FImageBase;
+    W.IsDll := IsDll;
     W.Subsystem := Subsystem;
     W.EntryRva := Entry;
     W.AddSection('.text', FTextRva, FStreamSize[stText],
@@ -995,15 +1685,23 @@ begin
     begin
       W.AddSection('.rdata', FRdataRva, FStreamSize[stRdata],
         FStreams[stRdata].AsString(), PeScnInitialisedData or PeScnMemRead);
+      if (DebugPdbPath <> '') and (FDebugDirOff >= 0) then
+        W.SetCodeViewDebugInSection('.rdata', FDebugDirOff, FDebugRsdsOff);
       RelocRva := PeAlignUp(FRdataRva + FStreamSize[stRdata],
         PeSectionAlignment);
     end;
     if (FStreamSize[stData] > 0) or (FStreamSize[stBss] > 0) then
     begin
-      W.AddSection('.data', FDataRva,
-        FStreamRva[stBss] + FStreamSize[stBss] - FDataRva,
-        FStreams[stData].AsString(),
-        PeScnInitialisedData or PeScnMemRead or PeScnMemWrite);
+      if FStreamSize[stData] > 0 then
+        W.AddSection('.data', FDataRva,
+          FStreamRva[stBss] + FStreamSize[stBss] - FDataRva,
+          FStreams[stData].AsString(),
+          PeScnInitialisedData or PeScnMemRead or PeScnMemWrite)
+      else
+        W.AddSection('.data', FDataRva,
+          FStreamRva[stBss] + FStreamSize[stBss] - FDataRva,
+          '',
+          PeScnUninitialisedData or PeScnMemRead or PeScnMemWrite);
       RelocRva := PeAlignUp(FStreamRva[stBss] + FStreamSize[stBss],
         PeSectionAlignment);
     end;
@@ -1035,6 +1733,45 @@ begin
       RelocRva := PeAlignUp(FOpdfRva + FStreamSize[stOpdf],
         PeSectionAlignment);
     end;
+    if (ManifestXml <> '') or (IconBytes <> '') or (ResBytes <> '') or
+       (FObjs.Count > 0) then
+    begin
+      { Collect any .blaise.res bytes embedded inside live input/archive .o files }
+      MergedRes := '';
+      for Oi := 0 to FObjs.Count - 1 do
+      begin
+        Obj := FObjs[Oi];
+        ObjLive := not FObjArchive[Oi];
+        if not ObjLive then
+          for Si := 0 to Obj.Sections.Count - 1 do
+            if FLiveSec[FSecFirst[Oi] + Si] then
+            begin
+              ObjLive := True;
+              Break;
+            end;
+        if not ObjLive then Continue;
+        for Si := 0 to Obj.Sections.Count - 1 do
+        begin
+          Sec := Obj.Sections[Si];
+          if (Sec.Name = '.blaise.res') and (Sec.Data <> '') then
+          begin
+            MergedRes := MergedRes + Sec.Data;
+            while (Length(MergedRes) mod 4) <> 0 do
+              MergedRes := MergedRes + #0;
+          end;
+        end;
+      end;
+      MergedRes := MergedRes + ResBytes;
+      if (ManifestXml <> '') or (IconBytes <> '') or (MergedRes <> '') then
+      begin
+        RsrcBytes := BuildWindowsResourceSectionEx(RelocRva, ManifestXml, IconBytes, MergedRes);
+        W.AddSection('.rsrc', RelocRva, Length(RsrcBytes), RsrcBytes,
+          PeScnInitialisedData or PeScnMemRead);
+        W.SetDirectory(PeDirResource, RelocRva, Length(RsrcBytes));
+        RelocRva := PeAlignUp(RelocRva + Length(RsrcBytes),
+          PeSectionAlignment);
+      end;
+    end;
     Relocs := BuildBaseRelocs(FBaseRelocs);
     if Length(Relocs) > 0 then
     begin
@@ -1048,6 +1785,9 @@ begin
         FImpTable.DirectorySize);
       W.SetDirectory(PeDirIat, FImpTable.IatRva, FImpTable.IatSize);
     end;
+    if FExpTableOff >= 0 then
+      W.SetDirectory(PeDirExport, FRdataRva + FExpTableOff,
+        FExpTable.DirectorySize);
     if FHasTls then
       W.SetDirectory(PeDirTls, FRdataRva + FTlsDirOff, PeTlsDirectorySize);
     if FUnwStarts.Count > 0 then
@@ -1061,8 +1801,12 @@ end;
 
 procedure TPeLinker.LinkToFile(const AEntrySym, AOutPath: string);
 var
-  Bytes: string;
+  Bytes, PdbBytes: string;
   FOut: TFileOutputStream;
+  Oi, Si, Flat, PubCount: Int;
+  Obj: TElfObjectFile;
+  Sym: TRdSymbol;
+  Pubs: array of TPdbPublicSym;
 begin
   Bytes := Link(AEntrySym);
   if FileExists(AOutPath) then
@@ -1074,6 +1818,53 @@ begin
   finally
     FOut.Close();
     FOut.Free();
+  end;
+  if DebugPdbPath <> '' then
+  begin
+    PubCount := 0;
+    for Oi := 0 to FObjs.Count - 1 do
+    begin
+      Obj := FObjs[Oi];
+      for Si := 0 to Obj.Symbols.Count - 1 do
+      begin
+        Sym := Obj.Symbols[Si];
+        if (Sym.Name = '') or (Sym.Shndx = SHN_UNDEF) or
+           (Sym.Shndx = SHN_ABS) or (Sym.Shndx = SHN_COMMON) then Continue;
+        if Sym.SymType <> STT_FUNC then Continue;
+        Flat := FSecFirst[Oi] + Sym.Shndx;
+        if FFoldedSec[Flat] or (FSecStream[Flat] <> stText) then Continue;
+        Inc(PubCount);
+      end;
+    end;
+    SetLength(Pubs, PubCount);
+    PubCount := 0;
+    for Oi := 0 to FObjs.Count - 1 do
+    begin
+      Obj := FObjs[Oi];
+      for Si := 0 to Obj.Symbols.Count - 1 do
+      begin
+        Sym := Obj.Symbols[Si];
+        if (Sym.Name = '') or (Sym.Shndx = SHN_UNDEF) or
+           (Sym.Shndx = SHN_ABS) or (Sym.Shndx = SHN_COMMON) then Continue;
+        if Sym.SymType <> STT_FUNC then Continue;
+        Flat := FSecFirst[Oi] + Sym.Shndx;
+        if FFoldedSec[Flat] or (FSecStream[Flat] <> stText) then Continue;
+        Pubs[PubCount].Name := Sym.Name;
+        Pubs[PubCount].Offset := FSecOff[Flat] + Sym.Value;
+        Inc(PubCount);
+      end;
+    end;
+    PdbBytes := BuildMinimalPdb70(FPdbGuid, Pubs);
+    if FileExists(DebugPdbPath) then
+      DeleteFile(DebugPdbPath);
+    FOut := TFileOutputStream.Create(DebugPdbPath);
+    try
+      FOut.Write(PChar(PdbBytes), Length(PdbBytes));
+      FOut.Flush();
+    finally
+      FOut.Close();
+      FOut.Free();
+    end;
   end;
 end;
 

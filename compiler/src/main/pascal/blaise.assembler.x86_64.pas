@@ -36,7 +36,7 @@ type
   EAssembler = class(Exception);
 
   TLabelInfo = record
-    Section: TContainerSectionKind;
+    Section: Int;
     Offset:  Int;
     Defined: Boolean;
   end;
@@ -1041,7 +1041,7 @@ end;
 
 type
   TRelocRequest = record
-    Section:  TContainerSectionKind;
+    Section:  Int;
     Offset:   Int;
     Symbol:   string;
     RType:    TContainerRelocKind;
@@ -1049,7 +1049,7 @@ type
   end;
 
   TEncodeContext = record
-    Section:  TContainerSectionKind;
+    Section:  Int;
     Offset:   Int;
     Relocs:      array of TRelocRequest;
     RelocCount:  Int;
@@ -1916,6 +1916,32 @@ begin
     Exit;
   end;
 
+  { ---- bsfl / bsfq (0F BC /r: bsf r/m, r_dst -> ModRM reg=dst, rm=src) ---- }
+  if (Mnem = 'bsfl') or (Mnem = 'bsfq') then
+  begin
+    if (Op1.Kind = opReg) and (not Op1.IsXmm) and
+       (Op2.Kind = opReg) and (not Op2.IsXmm) then
+      EmitSSERegReg(CB, 0, Mnem = 'bsfq', $BC, -1, Op1.Reg, Op2.Reg)
+    else if IsMemLike(Op1) and (Op2.Kind = opReg) and (not Op2.IsXmm) then
+      EmitSSERegMem(CB, ACtx, 0, Mnem = 'bsfq', $BC, -1, Op2.Reg, Op1)
+    else
+      raise EAssembler.Create(Mnem + ': unsupported operands');
+    Result := CB.Data;
+    Exit;
+  end;
+
+  { ---- pmovmskb %xmmSrc, %rDst (66 [REX] 0F D7 /r: reg=GP dst, rm=XMM src) ---- }
+  if Mnem = 'pmovmskb' then
+  begin
+    if (Op1.Kind = opReg) and Op1.IsXmm and
+       (Op2.Kind = opReg) and (not Op2.IsXmm) then
+      EmitSSERegReg(CB, $66, False, $D7, -1, Op1.Reg, Op2.Reg)
+    else
+      raise EAssembler.Create('pmovmskb: expected %xmm, %r32/%r64');
+    Result := CB.Data;
+    Exit;
+  end;
+
   { ---- SSE/FP instructions ---- }
   if (Mnem = 'movsd') or (Mnem = 'movss') or (Mnem = 'movapd') or (Mnem = 'movaps')
      or (Mnem = 'addsd') or (Mnem = 'subsd') or (Mnem = 'mulsd') or (Mnem = 'divsd')
@@ -1929,6 +1955,7 @@ begin
      or (Mnem = 'cvttsd2si') or (Mnem = 'cvttss2si')
      or (Mnem = 'pxor') or (Mnem = 'movdqa') or (Mnem = 'movdqu')
      or (Mnem = 'paddb') or (Mnem = 'pcmpgtb') or (Mnem = 'pcmpeqb')
+     or (Mnem = 'punpcklbw') or (Mnem = 'pand') or (Mnem = 'por')
      or (Mnem = 'psadbw') or (Mnem = 'pabsb') then
   begin
     Result := EncodeSSE(CB, ACtx, Mnem, Op1, Op2);
@@ -2711,13 +2738,16 @@ begin
   else if AMnem = 'cvttsd2si' then begin Prefix := $F2; Opcode1 := $2C; NeedRexW := True; end
   else if AMnem = 'cvttss2si' then begin Prefix := $F3; Opcode1 := $2C; NeedRexW := True; end
   { ---- SSE2 packed-integer (128-bit xmm) ---- }
-  else if AMnem = 'pxor'    then begin Prefix := $66; Opcode1 := $EF; end
-  else if AMnem = 'movdqa'  then begin Prefix := $66; Opcode1 := $6F; end
-  else if AMnem = 'movdqu'  then begin Prefix := $F3; Opcode1 := $6F; end
-  else if AMnem = 'paddb'   then begin Prefix := $66; Opcode1 := $FC; end
-  else if AMnem = 'pcmpgtb' then begin Prefix := $66; Opcode1 := $64; end
-  else if AMnem = 'pcmpeqb' then begin Prefix := $66; Opcode1 := $74; end
-  else if AMnem = 'psadbw'  then begin Prefix := $66; Opcode1 := $F6; end
+  else if AMnem = 'pxor'      then begin Prefix := $66; Opcode1 := $EF; end
+  else if AMnem = 'pand'      then begin Prefix := $66; Opcode1 := $DB; end
+  else if AMnem = 'por'       then begin Prefix := $66; Opcode1 := $EB; end
+  else if AMnem = 'movdqa'    then begin Prefix := $66; Opcode1 := $6F; end
+  else if AMnem = 'movdqu'    then begin Prefix := $F3; Opcode1 := $6F; end
+  else if AMnem = 'paddb'     then begin Prefix := $66; Opcode1 := $FC; end
+  else if AMnem = 'pcmpgtb'   then begin Prefix := $66; Opcode1 := $64; end
+  else if AMnem = 'pcmpeqb'   then begin Prefix := $66; Opcode1 := $74; end
+  else if AMnem = 'punpcklbw' then begin Prefix := $66; Opcode1 := $60; end
+  else if AMnem = 'psadbw'    then begin Prefix := $66; Opcode1 := $F6; end
   { 3-byte 0F 38 map. }
   else if AMnem = 'pabsb'   then begin Prefix := $66; Opcode1 := $38; Opcode2 := $1C; end
   else
@@ -2984,14 +3014,34 @@ begin
   Result := Int64(IA.Offset) - Int64(IB.Offset);
 end;
 
+function ExtractSectionToken(const AArgs: string): string;
+var
+  I, Len: Int;
+  C: Int32;
+begin
+  I := 0;
+  Len := Length(AArgs);
+  while (I < Len) and ((AArgs[I] = Ord(' ')) or (AArgs[I] = 9)) do
+    I := I + 1;
+  Result := '';
+  while I < Len do
+  begin
+    C := AArgs[I];
+    if (C = Ord(',')) or (C = Ord(' ')) or (C = 9) then
+      Break;
+    Result := Result + Chr(C);
+    I := I + 1;
+  end;
+end;
+
 procedure HandleDirective(const AParsed: TParsedLine;
-  var ASection: TContainerSectionKind; AWriter: IContainerWriter;
+  var ASection: Int; AWriter: TElfObjectWriter;
   var AGlobals: TDictionary<string, Boolean>;
   var AWeaks: TDictionary<string, Boolean>;
   var ATypes: TDictionary<string, TContainerSymType>;
   var ACtx: TEncodeContext);
 var
-  Dir, Args: string;
+  Dir, Args, SecTok: string;
   P: Int;
   Val: Int64;
   Buf: string;
@@ -3016,41 +3066,44 @@ begin
 
   if Dir = '.text' then
   begin
-    ASection := cskText;
+    ASection := Ord(cskText);
     Exit;
   end;
 
   if Dir = '.data' then
   begin
-    ASection := cskData;
+    ASection := Ord(cskData);
     Exit;
   end;
 
   if (Dir = '.section') then
   begin
-    if StartsWithStr(Args, '.rodata') then
-      ASection := cskRodata
+    SecTok := ExtractSectionToken(Args);
+    if (SecTok = '.text') or StartsWithStr(SecTok, '.text.') then
+      ASection := AWriter.EnsureNamedSection(cskText, SecTok)
+    else if (SecTok = '.rodata') or StartsWithStr(SecTok, '.rodata.') then
+      ASection := AWriter.EnsureNamedSection(cskRodata, SecTok)
     else if StartsWithStr(Args, '.tbss') then
-      ASection := cskTbss
+      ASection := Ord(cskTbss)
     else if StartsWithStr(Args, '.tdata') then
-      ASection := cskTdata
+      ASection := Ord(cskTdata)
     else if StartsWithStr(Args, '.note.GNU-stack') then
       Exit
-    else if StartsWithStr(Args, '.data') then
-      ASection := cskData
-    else if StartsWithStr(Args, '.bss') then
-      ASection := cskBss
-    else if StartsWithStr(Args, 'blaise_unwind') then
-      { exception unwind tables: alloc+write progbits, one block per object }
-      ASection := cskUnwind
+    else if (SecTok = '.data') or StartsWithStr(SecTok, '.data.') then
+      ASection := AWriter.EnsureNamedSection(cskData, SecTok)
+    else if (SecTok = '.bss') or StartsWithStr(SecTok, '.bss.') then
+      ASection := AWriter.EnsureNamedSection(cskBss, SecTok)
+    else if (SecTok = 'blaise_unwind') or StartsWithStr(SecTok, 'blaise_unwind.') then
+      { exception unwind tables: alloc+write progbits, per-object or per-routine }
+      ASection := AWriter.EnsureNamedSection(cskUnwind, SecTok)
     else if StartsWithStr(Args, '.blaise.imports') then
       { (symbol, library) link metadata: a non-allocated section }
-      ASection := cskImports
+      ASection := Ord(cskImports)
     else if StartsWithStr(Args, '.opdf') then
       { OPDF debug section: alloc+write progbits data.  Holds .byte/.word/.int/
         .quad/.ascii records emitted by uDebugOPDF; .quad <label> lines become
         R_X86_64_64 relocations via the same data-section machinery below. }
-      ASection := cskOpdf
+      ASection := Ord(cskOpdf)
     else
       raise EAssembler.Create('unsupported section: ' + Args);
     Exit;
@@ -3102,7 +3155,7 @@ begin
   begin
     P := 0;
     Val := ParseInt(Args, P);
-    AWriter.AlignSection(ASection, Int(Val));
+    AWriter.AlignSectionById(ASection, Int(Val));
     Exit;
   end;
 
@@ -3123,7 +3176,7 @@ begin
       if not FieldFits(Val, 8) then
         AsmLineError(AParsed.LineNum, AParsed.RawLine,
           '.byte value out of range: ' + IntToStr(Val));
-      AWriter.AppendByte(ASection, Val);
+      AWriter.AppendByteById(ASection, Val);
     end;
     Exit;
   end;
@@ -3142,7 +3195,7 @@ begin
       if not FieldFits(Val, 16) then
         AsmLineError(AParsed.LineNum, AParsed.RawLine,
           '.word value out of range: ' + IntToStr(Val));
-      AWriter.AppendWord(ASection, Val);
+      AWriter.AppendWordById(ASection, Val);
     end;
     Exit;
   end;
@@ -3171,7 +3224,7 @@ begin
     end;
     for I := 0 to Count - 1 do
       for J := 0 to Size - 1 do
-        AWriter.AppendByte(ASection, (FillVal shr (J * 8)) and $FF);
+        AWriter.AppendByteById(ASection, (FillVal shr (J * 8)) and $FF);
     Exit;
   end;
 
@@ -3184,7 +3237,7 @@ begin
       Val := LabelDifference(Args, ACtx);
       if not FieldFits(Val, 32) then
         raise EAssembler.Create('.long label difference out of range: ' + Args);
-      AWriter.AppendDWord(ASection, Val);
+      AWriter.AppendDWordById(ASection, Val);
       Exit;
     end;
     DataOp := ParseOperand(Args, 0, OpEnd);
@@ -3193,16 +3246,16 @@ begin
       { .long <symbol>[+disp] — absolute 32-bit address, filled in by
         the linker via R_X86_64_32. }
       ACtx.Section := ASection;
-      AddRelocReq(ACtx, AWriter.CurrentOffset(ASection), DataOp.Sym,
+      AddRelocReq(ACtx, AWriter.CurrentOffsetById(ASection), DataOp.Sym,
                   crk32, DataOp.SymDisp);
-      AWriter.AppendDWord(ASection, 0);
+      AWriter.AppendDWordById(ASection, 0);
     end
     else if DataOp.Kind = opImm then
     begin
       if not FieldFits(DataOp.Imm, 32) then
         AsmLineError(AParsed.LineNum, AParsed.RawLine,
           '.long value out of range: ' + IntToStr(DataOp.Imm));
-      AWriter.AppendDWord(ASection, DataOp.Imm);
+      AWriter.AppendDWordById(ASection, DataOp.Imm);
     end
     else
       raise EAssembler.Create('.long: unsupported operand: ' + Args);
@@ -3213,7 +3266,7 @@ begin
   begin
     if IsLabelDifference(Args) then
     begin
-      AWriter.AppendQWord(ASection, LabelDifference(Args, ACtx));
+      AWriter.AppendQWordById(ASection, LabelDifference(Args, ACtx));
       Exit;
     end;
     DataOp := ParseOperand(Args, 0, OpEnd);
@@ -3224,12 +3277,12 @@ begin
         R_X86_64_64.  Silently emitting zero here corrupts every
         vtable in the program. }
       ACtx.Section := ASection;
-      AddRelocReq(ACtx, AWriter.CurrentOffset(ASection), DataOp.Sym,
+      AddRelocReq(ACtx, AWriter.CurrentOffsetById(ASection), DataOp.Sym,
                   crk64, DataOp.SymDisp);
-      AWriter.AppendQWord(ASection, 0);
+      AWriter.AppendQWordById(ASection, 0);
     end
     else if DataOp.Kind = opImm then
-      AWriter.AppendQWord(ASection, DataOp.Imm)
+      AWriter.AppendQWordById(ASection, DataOp.Imm)
     else
       raise EAssembler.Create('.quad: unsupported operand: ' + Args);
     Exit;
@@ -3239,8 +3292,8 @@ begin
   begin
     DVal := _StrToDouble(PChar(Args));
     Val := DoubleBits(DVal);
-    AWriter.AppendDWord(ASection, Int32(Val and $FFFFFFFF));
-    AWriter.AppendDWord(ASection, Int32((Val shr 32) and $FFFFFFFF));
+    AWriter.AppendDWordById(ASection, Int32(Val and $FFFFFFFF));
+    AWriter.AppendDWordById(ASection, Int32((Val shr 32) and $FFFFFFFF));
     Exit;
   end;
 
@@ -3248,7 +3301,7 @@ begin
   begin
     DVal := _StrToDouble(PChar(Args));
     FVal := Float32(DVal);
-    AWriter.AppendDWord(ASection, SingleBits(FVal));
+    AWriter.AppendDWordById(ASection, SingleBits(FVal));
     Exit;
   end;
 
@@ -3330,7 +3383,7 @@ begin
         I := I + 1;
       end;
     end;
-    AWriter.Append(ASection, Buf);
+    AWriter.AppendById(ASection, Buf);
     Exit;
   end;
 
@@ -3338,7 +3391,7 @@ begin
   begin
     P := 0;
     Val := ParseInt(Args, P);
-    AWriter.AppendZeros(ASection, Int(Val));
+    AWriter.AppendZerosById(ASection, Int(Val));
     Exit;
   end;
 
@@ -3346,7 +3399,7 @@ begin
   begin
     P := 0;
     Val := ParseInt(Args, P);
-    AWriter.AlignSection(ASection, 1 shl Int(Val));
+    AWriter.AlignSectionById(ASection, 1 shl Int(Val));
     Exit;
   end;
 
@@ -3392,10 +3445,10 @@ var
   Globals: TDictionary<string, Boolean>;
   Weaks: TDictionary<string, Boolean>;
   Types: TDictionary<string, TContainerSymType>;
-  Writer: IContainerWriter;
+  Writer: TElfObjectWriter;
   I: Int;
   PL: TParsedLine;
-  Section: TContainerSectionKind;
+  Section: Int;
   Info: TLabelInfo;
   Ctx: TEncodeContext;
   Encoded: string;
@@ -3434,7 +3487,7 @@ begin
     ParsedCount := Lines.Count;
 
     { ---- Pass 1: collect labels and compute section sizes ---- }
-    Section := cskText;
+    Section := Ord(cskText);
     Ctx.Labels := Labels;
     Ctx.Pass := 1;
 
@@ -3448,7 +3501,7 @@ begin
             raise EAssembler.Create('line ' + IntToStr(PL.LineNum)
               + ': duplicate label: ' + PL.Mnemonic);
           Info.Section := Section;
-          Info.Offset := Writer.CurrentOffset(Section);
+          Info.Offset := Writer.CurrentOffsetById(Section);
           Info.Defined := True;
           Labels.Add(PL.Mnemonic, Info);
         end;
@@ -3466,14 +3519,14 @@ begin
         lkInstr:
         begin
           Ctx.Section := Section;
-          Ctx.Offset := Writer.CurrentOffset(Section);
+          Ctx.Offset := Writer.CurrentOffsetById(Section);
           try
             Encoded := EncodeInstruction(Ctx, PL);
           except
             on E: EAssembler do
               AsmLineError(PL.LineNum, PL.RawLine, E.Message);
           end;
-          Writer.AppendZeros(Section, Length(Encoded));
+          Writer.AppendZerosById(Section, Length(Encoded));
         end;
       else
         { lkEmpty: a blank or comment-only line — nothing to assemble.  Named
@@ -3483,14 +3536,13 @@ begin
     end;
 
     { ---- Reset section offsets for pass 2 ---- }
-    { Reassignment releases the pass-1 writer (IContainerWriter is
-      ARC-managed — no manual Free). }
+    Writer.Free();
     Writer := TElfObjectWriter.Create();
     SetLength(Ctx.Relocs, 0);
     Ctx.RelocCount := 0;
 
     { ---- Pass 2: encode with resolved labels ---- }
-    Section := cskText;
+    Section := Ord(cskText);
     Ctx.Pass := 2;
 
     for I := 0 to ParsedCount - 1 do
@@ -3500,7 +3552,7 @@ begin
         lkLabel:
         begin
           Info.Section := Section;
-          Info.Offset := Writer.CurrentOffset(Section);
+          Info.Offset := Writer.CurrentOffsetById(Section);
           Info.Defined := True;
           Labels.Add(PL.Mnemonic, Info);
         end;
@@ -3518,14 +3570,14 @@ begin
         lkInstr:
         begin
           Ctx.Section := Section;
-          Ctx.Offset := Writer.CurrentOffset(Section);
+          Ctx.Offset := Writer.CurrentOffsetById(Section);
           try
             Encoded := EncodeInstruction(Ctx, PL);
           except
             on E: EAssembler do
               AsmLineError(PL.LineNum, PL.RawLine, E.Message);
           end;
-          Writer.Append(Section, Encoded);
+          Writer.AppendById(Section, Encoded);
         end;
       else
         { lkEmpty: a blank or comment-only line — nothing to assemble.  Named
@@ -3557,14 +3609,14 @@ begin
           section; mirror that.  External linkers resolve @tpoff against a
           non-TLS symbol as a plain vaddr, which puts threadvars at a wild
           positive thread-pointer offset in cc-linked binaries. }
-        if (LabelVal.Section = cskTbss) or (LabelVal.Section = cskTdata) then
+        if (LabelVal.Section = Ord(cskTbss)) or (LabelVal.Section = Ord(cskTdata)) then
           SType := cstTLS
         else
           SType := cstNone;
       end;
 
-      Writer.DefineSymbol(LabelKey, LabelVal.Section,
-                          LabelVal.Offset, 0, Bind, SType);
+      Writer.DefineSymbolById(LabelKey, LabelVal.Section,
+                              LabelVal.Offset, 0, Bind, SType);
     end;
 
     { ---- Apply relocations ---- }
@@ -3574,13 +3626,13 @@ begin
       SymIdx := Writer.FindSymbol(R.Symbol);
       if SymIdx < 0 then
         SymIdx := Writer.ExternSymbol(R.Symbol);
-      Writer.AddReloc(R.Section, R.Offset, SymIdx, R.RType, R.Addend);
+      Writer.AddRelocById(R.Section, R.Offset, SymIdx, R.RType, R.Addend);
     end;
 
     Result := Writer.Finish();
   finally
     SetLength(Ctx.Relocs, 0);
-    { Writer is IContainerWriter — released by ARC at scope exit, not Free. }
+    Writer.Free();
     Types.Free();
     Weaks.Free();
     Globals.Free();

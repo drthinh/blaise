@@ -155,10 +155,50 @@ function HmacSha256Hex(const AKey, AData: string): string;
   length, then ORs in a length-mismatch flag.  Never short-circuits. }
 function ConstantTimeEqual(const A, B: string): Boolean;
 
+{ Cryptographic random bytes via lazy-loaded Windows BCryptGenRandom. }
+function RandomBytes(ACount: Int): string;
+function RandomHex(AByteCount: Int): string;
+
+{ HMAC-SHA512 (RFC 2104 / RFC 4231).  Returns raw 64-byte MAC / 128-char hex. }
+function HmacSha512(const AKey, AData: string): string;
+function HmacSha512Hex(const AKey, AData: string): string;
+
+{ PBKDF2-HMAC-SHA256 key derivation (RFC 2898). }
+function Pbkdf2HmacSha256(const APassword, ASalt: string; AIterations, AKeyLen: Int): string;
+
+{ HKDF-SHA256 Extract & Expand (RFC 5869). }
+function HkdfExtractSha256(const ASalt, AIkm: string): string;
+function HkdfExpandSha256(const APrk, AInfo: string; ALen: Int): string;
+function HkdfSha256(const ASalt, AIkm, AInfo: string; ALen: Int): string;
+
+{ ChaCha20 stream cipher (RFC 8439, 32-byte key, 12-byte nonce). }
+function ChaCha20Xor(const AKey32, ANonce12: string; ACounter: UInt32; const AData: string): string;
+
+{ Poly1305 one-time MAC (RFC 8439, 32-byte key -> 16-byte tag). }
+function Poly1305Tag(const AKey32, AData: string): string;
+
+{ Authenticated encryption AEAD_ChaCha20_Poly1305 (RFC 8439 Section 2.8). }
+procedure ChaCha20Poly1305Encrypt(const AKey32, ANonce12, AAad, APlain: string;
+  out ACipher, ATag16: string);
+function ChaCha20Poly1305Decrypt(const AKey32, ANonce12, AAad, ACipher, ATag16: string;
+  out APlain: string): Boolean;
+
 implementation
 
 uses
-  StrUtils;
+  SysUtils, StrUtils;
+
+type
+  TBCryptGenRandomFn = function(AAlg: Pointer; ABuf: Pointer;
+    ABufLen, AFlags: UInt32): Int32; cdecl;
+
+function sc_LoadLibraryA(AName: PChar): Pointer; external 'kernel32' name 'LoadLibraryA';
+function sc_GetProcAddress(AMod: Pointer; AName: PChar): Pointer; external 'kernel32' name 'GetProcAddress';
+
+var
+  GBCryptMod: Pointer;
+  GBCryptGenRandom: TBCryptGenRandomFn;
+  GBCryptLoaded: Boolean;
 
 const
   MASK32 = $FFFFFFFF;
@@ -866,6 +906,450 @@ begin
   for I := 0 to MinLen - 1 do
     Diff := Diff or (Byte(A[I]) xor Byte(B[I]));
   Result := Diff = 0;
+end;
+
+function RandomBytes(ACount: Int): string;
+const
+  BCRYPT_USE_SYSTEM_PREFERRED_RNG = $00000002;
+var
+  Buf: string;
+  Status: Int32;
+begin
+  if ACount < 0 then
+    raise Exception.Create('RandomBytes: negative count');
+  if ACount = 0 then Exit('');
+  if not GBCryptLoaded then
+  begin
+    GBCryptMod := sc_LoadLibraryA(PChar('bcrypt.dll'));
+    if GBCryptMod <> nil then
+      GBCryptGenRandom := TBCryptGenRandomFn(sc_GetProcAddress(GBCryptMod, PChar('BCryptGenRandom')));
+    GBCryptLoaded := True;
+  end;
+  if not Assigned(GBCryptGenRandom) then
+    raise Exception.Create('RandomBytes: bcrypt.dll / BCryptGenRandom unavailable');
+  SetLength(Buf, ACount);
+  Status := GBCryptGenRandom(nil, Pointer(Buf), UInt32(ACount), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+  if Status < 0 then
+    raise Exception.Create('RandomBytes: BCryptGenRandom failed (' + IntToStr(Status) + ')');
+  Result := Buf;
+end;
+
+function RandomHex(AByteCount: Int): string;
+begin
+  Result := DigestToHex(RandomBytes(AByteCount));
+end;
+
+function HmacSha512(const AKey, AData: string): string;
+const
+  BLOCK_SIZE = 128;
+var
+  KeyBlock, InnerHash: string;
+  IPad, OPad: TStringBuilder;
+  I: Int;
+begin
+  if Length(AKey) > BLOCK_SIZE then
+    KeyBlock := Sha512(AKey)
+  else
+    KeyBlock := AKey;
+
+  IPad := TStringBuilder.Create();
+  OPad := TStringBuilder.Create();
+  try
+    for I := 0 to BLOCK_SIZE - 1 do
+    begin
+      if I < Length(KeyBlock) then
+      begin
+        IPad.AppendByte(Byte(KeyBlock[I]) xor $36);
+        OPad.AppendByte(Byte(KeyBlock[I]) xor $5C);
+      end
+      else
+      begin
+        IPad.AppendByte($36);
+        OPad.AppendByte($5C);
+      end;
+    end;
+    IPad.Append(AData);
+    InnerHash := Sha512(IPad.ToString());
+    OPad.Append(InnerHash);
+    Result := Sha512(OPad.ToString());
+  finally
+    IPad.Free();
+    OPad.Free();
+  end;
+end;
+
+function HmacSha512Hex(const AKey, AData: string): string;
+begin
+  Result := DigestToHex(HmacSha512(AKey, AData));
+end;
+
+function Pbkdf2HmacSha256(const APassword, ASalt: string; AIterations, AKeyLen: Int): string;
+var
+  Blocks, Blk, It, K: Int;
+  SaltBlk, U: string;
+  TAcc: array[0..31] of Byte;
+  OutSB, BlkSB: TStringBuilder;
+begin
+  if AIterations <= 0 then
+    raise Exception.Create('Pbkdf2HmacSha256: iterations must be > 0');
+  if AKeyLen < 0 then
+    raise Exception.Create('Pbkdf2HmacSha256: key length must be >= 0');
+  if AKeyLen = 0 then Exit('');
+  Blocks := (AKeyLen + 31) div 32;
+  OutSB := TStringBuilder.Create();
+  BlkSB := TStringBuilder.Create();
+  try
+    for Blk := 1 to Blocks do
+    begin
+      BlkSB.Clear();
+      BlkSB.Append(ASalt);
+      BlkSB.AppendByte(Byte((Blk shr 24) and $FF));
+      BlkSB.AppendByte(Byte((Blk shr 16) and $FF));
+      BlkSB.AppendByte(Byte((Blk shr 8) and $FF));
+      BlkSB.AppendByte(Byte(Blk and $FF));
+      SaltBlk := BlkSB.ToString();
+      U := HmacSha256(APassword, SaltBlk);
+      for K := 0 to 31 do
+        TAcc[K] := Byte(U[K]);
+      for It := 2 to AIterations do
+      begin
+        U := HmacSha256(APassword, U);
+        for K := 0 to 31 do
+          TAcc[K] := TAcc[K] xor Byte(U[K]);
+      end;
+      for K := 0 to 31 do
+        if OutSB.Length < AKeyLen then
+          OutSB.AppendByte(TAcc[K]);
+    end;
+    Result := OutSB.ToString();
+  finally
+    BlkSB.Free();
+    OutSB.Free();
+  end;
+end;
+
+function HkdfExtractSha256(const ASalt, AIkm: string): string;
+type
+  PBytePtr = ^Byte;
+var
+  Salt: string;
+begin
+  if Length(ASalt) = 0 then
+  begin
+    SetLength(Salt, 32);
+    FillByte(PBytePtr(Pointer(Salt))^, 32, 0);
+  end
+  else
+    Salt := ASalt;
+  Result := HmacSha256(Salt, AIkm);
+end;
+
+function HkdfExpandSha256(const APrk, AInfo: string; ALen: Int): string;
+var
+  TPrev, InMsg: string;
+  Counter, NBlocks, K: Int;
+  OutSB, MsgSB: TStringBuilder;
+begin
+  if (ALen < 0) or (ALen > 255 * 32) then
+    raise Exception.Create('HkdfExpandSha256: invalid output length');
+  if ALen = 0 then Exit('');
+  NBlocks := (ALen + 31) div 32;
+  TPrev := '';
+  OutSB := TStringBuilder.Create();
+  MsgSB := TStringBuilder.Create();
+  try
+    for Counter := 1 to NBlocks do
+    begin
+      MsgSB.Clear();
+      MsgSB.Append(TPrev);
+      MsgSB.Append(AInfo);
+      MsgSB.AppendByte(Byte(Counter and $FF));
+      InMsg := MsgSB.ToString();
+      TPrev := HmacSha256(APrk, InMsg);
+      for K := 0 to 31 do
+        if OutSB.Length < ALen then
+          OutSB.AppendByte(Byte(TPrev[K]));
+    end;
+    Result := OutSB.ToString();
+  finally
+    MsgSB.Free();
+    OutSB.Free();
+  end;
+end;
+
+function HkdfSha256(const ASalt, AIkm, AInfo: string; ALen: Int): string;
+begin
+  Result := HkdfExpandSha256(HkdfExtractSha256(ASalt, AIkm), AInfo, ALen);
+end;
+
+function LoadLeU32(P: PChar): UInt32;
+begin
+  Result := UInt32(P[0] and $FF) or
+            (UInt32(P[1] and $FF) shl 8) or
+            (UInt32(P[2] and $FF) shl 16) or
+            (UInt32(P[3] and $FF) shl 24);
+end;
+
+procedure StoreLeU32(P: PChar; V: UInt32);
+begin
+  P[0] := V and $FF;
+  P[1] := (V shr 8) and $FF;
+  P[2] := (V shr 16) and $FF;
+  P[3] := (V shr 24) and $FF;
+end;
+
+procedure ChaCha20Block(const AKey32, ANonce12: string; ACounter: UInt32; var AOut64: array of Byte);
+var
+  State, Work: array[0..15] of UInt32;
+  KP, NP, OP: PChar;
+  I, R: Int;
+
+  procedure QR(A, B, C, D: Int);
+  begin
+    Work[A] := (Work[A] + Work[B]) and MASK32; Work[D] := Rotl32(Work[D] xor Work[A], 16);
+    Work[C] := (Work[C] + Work[D]) and MASK32; Work[B] := Rotl32(Work[B] xor Work[C], 12);
+    Work[A] := (Work[A] + Work[B]) and MASK32; Work[D] := Rotl32(Work[D] xor Work[A], 8);
+    Work[C] := (Work[C] + Work[D]) and MASK32; Work[B] := Rotl32(Work[B] xor Work[C], 7);
+  end;
+begin
+  KP := PChar(Pointer(AKey32));
+  NP := PChar(Pointer(ANonce12));
+  State[0] := $61707865; State[1] := $3320646E;
+  State[2] := $79622D32; State[3] := $6B206574;
+  for I := 0 to 7 do
+    State[4 + I] := LoadLeU32(KP + I * 4);
+  State[12] := ACounter and MASK32;
+  State[13] := LoadLeU32(NP);
+  State[14] := LoadLeU32(NP + 4);
+  State[15] := LoadLeU32(NP + 8);
+  for I := 0 to 15 do Work[I] := State[I];
+  for R := 1 to 10 do
+  begin
+    QR(0, 4, 8, 12);  QR(1, 5, 9, 13);  QR(2, 6, 10, 14); QR(3, 7, 11, 15);
+    QR(0, 5, 10, 15); QR(1, 6, 11, 12); QR(2, 7, 8, 13);  QR(3, 4, 9, 14);
+  end;
+  OP := PChar(@AOut64[0]);
+  for I := 0 to 15 do
+    StoreLeU32(OP + I * 4, (Work[I] + State[I]) and MASK32);
+end;
+
+function ChaCha20Xor(const AKey32, ANonce12: string; ACounter: UInt32; const AData: string): string;
+var
+  KeyStream: array[0..63] of Byte;
+  OutBuf: string;
+  SrcP, DstP: PChar;
+  Off, N, Chunk, I: Int;
+  Ctr: UInt32;
+begin
+  if Length(AKey32) <> 32 then
+    raise Exception.Create('ChaCha20Xor: key must be 32 bytes');
+  if Length(ANonce12) <> 12 then
+    raise Exception.Create('ChaCha20Xor: nonce must be 12 bytes');
+  N := Length(AData);
+  if N = 0 then Exit('');
+  SetLength(OutBuf, N);
+  SrcP := PChar(Pointer(AData));
+  DstP := PChar(Pointer(OutBuf));
+  Off := 0;
+  Ctr := ACounter;
+  while Off < N do
+  begin
+    ChaCha20Block(AKey32, ANonce12, Ctr, KeyStream);
+    Chunk := N - Off;
+    if Chunk > 64 then Chunk := 64;
+    for I := 0 to Chunk - 1 do
+      DstP[Off + I] := (SrcP[Off + I] and $FF) xor KeyStream[I];
+    Off := Off + Chunk;
+    Inc(Ctr);
+  end;
+  Result := OutBuf;
+end;
+
+function Poly1305Tag(const AKey32, AData: string): string;
+var
+  RBytes: array[0..15] of Byte;
+  BlkBuf: array[0..16] of Byte;
+  KP, DP, BlkP: PChar;
+  T0, T1, T2, T3: UInt64;
+  R0, R1, R2, R3, R4, S1, S2, S3, S4: UInt64;
+  H0, H1, H2, H3, H4: UInt64;
+  D0, D1, D2, D3, D4, C: UInt64;
+  U0, U1, U2, U3, U4: UInt64;
+  G0, G1, G2, G3, G4, Mask, NMask: UInt64;
+  F0, F1, F2, F3: UInt64;
+  Off, N, BlkLen, I: Int;
+  OutStr: string;
+  OutP: PChar;
+begin
+  if Length(AKey32) <> 32 then
+    raise Exception.Create('Poly1305Tag: key must be 32 bytes');
+  KP := PChar(Pointer(AKey32));
+  for I := 0 to 15 do RBytes[I] := KP[I] and $FF;
+  RBytes[3] := RBytes[3] and 15;
+  RBytes[7] := RBytes[7] and 15;
+  RBytes[11] := RBytes[11] and 15;
+  RBytes[15] := RBytes[15] and 15;
+  RBytes[4] := RBytes[4] and 252;
+  RBytes[8] := RBytes[8] and 252;
+  RBytes[12] := RBytes[12] and 252;
+
+  BlkP := PChar(@RBytes[0]);
+  T0 := UInt64(LoadLeU32(BlkP));
+  T1 := UInt64(LoadLeU32(BlkP + 4));
+  T2 := UInt64(LoadLeU32(BlkP + 8));
+  T3 := UInt64(LoadLeU32(BlkP + 12));
+
+  R0 := T0 and $03FFFFFF;
+  R1 := ((T0 shr 26) or (T1 shl 6)) and $03FFFFFF;
+  R2 := ((T1 shr 20) or (T2 shl 12)) and $03FFFFFF;
+  R3 := ((T2 shr 14) or (T3 shl 18)) and $03FFFFFF;
+  R4 := (T3 shr 8) and $00FFFFFF;
+
+  S1 := R1 * 5; S2 := R2 * 5; S3 := R3 * 5; S4 := R4 * 5;
+  H0 := 0; H1 := 0; H2 := 0; H3 := 0; H4 := 0;
+
+  N := Length(AData);
+  DP := PChar(Pointer(AData));
+  Off := 0;
+  BlkP := PChar(@BlkBuf[0]);
+  while Off < N do
+  begin
+    BlkLen := N - Off;
+    if BlkLen > 16 then BlkLen := 16;
+    for I := 0 to 16 do BlkBuf[I] := 0;
+    for I := 0 to BlkLen - 1 do BlkBuf[I] := DP[Off + I] and $FF;
+    BlkBuf[BlkLen] := 1;
+
+    U0 := UInt64(LoadLeU32(BlkP));
+    U1 := UInt64(LoadLeU32(BlkP + 4));
+    U2 := UInt64(LoadLeU32(BlkP + 8));
+    U3 := UInt64(LoadLeU32(BlkP + 12));
+    U4 := UInt64(BlkBuf[16]);
+
+    H0 := H0 + (U0 and $03FFFFFF);
+    H1 := H1 + (((U0 shr 26) or (U1 shl 6)) and $03FFFFFF);
+    H2 := H2 + (((U1 shr 20) or (U2 shl 12)) and $03FFFFFF);
+    H3 := H3 + (((U2 shr 14) or (U3 shl 18)) and $03FFFFFF);
+    H4 := H4 + ((U3 shr 8) or (U4 shl 24));
+
+    D0 := H0 * R0 + H1 * S4 + H2 * S3 + H3 * S2 + H4 * S1;
+    D1 := H0 * R1 + H1 * R0 + H2 * S4 + H3 * S3 + H4 * S2;
+    D2 := H0 * R2 + H1 * R1 + H2 * R0 + H3 * S4 + H4 * S3;
+    D3 := H0 * R3 + H1 * R2 + H2 * R1 + H3 * R0 + H4 * S4;
+    D4 := H0 * R4 + H1 * R3 + H2 * R2 + H3 * R1 + H4 * R0;
+
+    C := D0 shr 26; H0 := D0 and $03FFFFFF; D1 := D1 + C;
+    C := D1 shr 26; H1 := D1 and $03FFFFFF; D2 := D2 + C;
+    C := D2 shr 26; H2 := D2 and $03FFFFFF; D3 := D3 + C;
+    C := D3 shr 26; H3 := D3 and $03FFFFFF; D4 := D4 + C;
+    C := D4 shr 26; H4 := D4 and $03FFFFFF; H0 := H0 + C * 5;
+    C := H0 shr 26; H0 := H0 and $03FFFFFF; H1 := H1 + C;
+
+    Off := Off + BlkLen;
+  end;
+
+  C := H1 shr 26; H1 := H1 and $03FFFFFF; H2 := H2 + C;
+  C := H2 shr 26; H2 := H2 and $03FFFFFF; H3 := H3 + C;
+  C := H3 shr 26; H3 := H3 and $03FFFFFF; H4 := H4 + C;
+  C := H4 shr 26; H4 := H4 and $03FFFFFF; H0 := H0 + C * 5;
+  C := H0 shr 26; H0 := H0 and $03FFFFFF; H1 := H1 + C;
+
+  G0 := H0 + 5; C := G0 shr 26; G0 := G0 and $03FFFFFF;
+  G1 := H1 + C; C := G1 shr 26; G1 := G1 and $03FFFFFF;
+  G2 := H2 + C; C := G2 shr 26; G2 := G2 and $03FFFFFF;
+  G3 := H3 + C; C := G3 shr 26; G3 := G3 and $03FFFFFF;
+  G4 := (H4 + C) - (UInt64(1) shl 26);
+
+  Mask := (G4 shr 63) - UInt64(1);
+  NMask := not Mask;
+  H0 := (H0 and NMask) or (G0 and Mask);
+  H1 := (H1 and NMask) or (G1 and Mask);
+  H2 := (H2 and NMask) or (G2 and Mask);
+  H3 := (H3 and NMask) or (G3 and Mask);
+  H4 := (H4 and NMask) or (G4 and Mask);
+
+  T0 := (H0 or (H1 shl 26)) and $FFFFFFFF;
+  T1 := ((H1 shr 6) or (H2 shl 20)) and $FFFFFFFF;
+  T2 := ((H2 shr 12) or (H3 shl 14)) and $FFFFFFFF;
+  T3 := ((H3 shr 18) or (H4 shl 8)) and $FFFFFFFF;
+
+  F0 := T0 + UInt64(LoadLeU32(KP + 16));
+  F1 := T1 + UInt64(LoadLeU32(KP + 20)) + (F0 shr 32);
+  F2 := T2 + UInt64(LoadLeU32(KP + 24)) + (F1 shr 32);
+  F3 := T3 + UInt64(LoadLeU32(KP + 28)) + (F2 shr 32);
+
+  SetLength(OutStr, 16);
+  OutP := PChar(Pointer(OutStr));
+  StoreLeU32(OutP,      UInt32(F0 and $FFFFFFFF));
+  StoreLeU32(OutP + 4,  UInt32(F1 and $FFFFFFFF));
+  StoreLeU32(OutP + 8,  UInt32(F2 and $FFFFFFFF));
+  StoreLeU32(OutP + 12, UInt32(F3 and $FFFFFFFF));
+  Result := OutStr;
+end;
+
+function BuildAeadMacInput(const AAad, ACipher: string): string;
+var
+  MacSB: TStringBuilder;
+  PadLen: Int;
+  ALen, CLen: UInt64;
+  I: Int;
+begin
+  MacSB := TStringBuilder.Create();
+  try
+    MacSB.Append(AAad);
+    PadLen := (16 - (Length(AAad) mod 16)) mod 16;
+    for I := 1 to PadLen do MacSB.AppendByte(0);
+    MacSB.Append(ACipher);
+    PadLen := (16 - (Length(ACipher) mod 16)) mod 16;
+    for I := 1 to PadLen do MacSB.AppendByte(0);
+    ALen := UInt64(Length(AAad));
+    CLen := UInt64(Length(ACipher));
+    for I := 0 to 7 do MacSB.AppendByte(Byte((ALen shr (I * 8)) and $FF));
+    for I := 0 to 7 do MacSB.AppendByte(Byte((CLen shr (I * 8)) and $FF));
+    Result := MacSB.ToString();
+  finally
+    MacSB.Free();
+  end;
+end;
+
+function Poly1305Otk(const AKey32, ANonce12: string): string;
+var
+  Blk: array[0..63] of Byte;
+  Res: string;
+  P: PChar;
+  I: Int;
+begin
+  ChaCha20Block(AKey32, ANonce12, 0, Blk);
+  SetLength(Res, 32);
+  P := PChar(Pointer(Res));
+  for I := 0 to 31 do P[I] := Blk[I];
+  Result := Res;
+end;
+
+procedure ChaCha20Poly1305Encrypt(const AKey32, ANonce12, AAad, APlain: string;
+  out ACipher, ATag16: string);
+var
+  Otk, MacIn: string;
+begin
+  Otk := Poly1305Otk(AKey32, ANonce12);
+  ACipher := ChaCha20Xor(AKey32, ANonce12, 1, APlain);
+  MacIn := BuildAeadMacInput(AAad, ACipher);
+  ATag16 := Poly1305Tag(Otk, MacIn);
+end;
+
+function ChaCha20Poly1305Decrypt(const AKey32, ANonce12, AAad, ACipher, ATag16: string;
+  out APlain: string): Boolean;
+var
+  Otk, MacIn, ExpectedTag: string;
+begin
+  APlain := '';
+  if Length(ATag16) <> 16 then Exit(False);
+  Otk := Poly1305Otk(AKey32, ANonce12);
+  MacIn := BuildAeadMacInput(AAad, ACipher);
+  ExpectedTag := Poly1305Tag(Otk, MacIn);
+  if not ConstantTimeEqual(ExpectedTag, ATag16) then Exit(False);
+  APlain := ChaCha20Xor(AKey32, ANonce12, 1, ACipher);
+  Result := True;
 end;
 
 end.

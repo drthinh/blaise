@@ -306,6 +306,44 @@ type
     property Values[Index: Int]: V read GetValue;
   end;
 
+  { Hash set backed by TDictionary<T, Byte> with O(1) lookup above threshold. }
+  THashSet<T> = class
+    FMap: TDictionary<T, Byte>;
+    procedure EnsureMap;
+    constructor Create;
+    destructor Destroy; override;
+    function  Add(Value: T): Boolean;
+    function  Remove(const Value: T): Boolean;
+    function  Contains(const Value: T): Boolean;
+    procedure Clear;
+    function  GetCount: Int;
+    function  IsEmpty: Boolean;
+    function  ToList: TList<T>;
+    procedure UnionWith(AOther: THashSet<T>);
+    procedure IntersectWith(AOther: THashSet<T>);
+    procedure ExceptWith(AOther: THashSet<T>);
+    property Count: Int read GetCount;
+  end;
+
+  { Binary min-heap priority queue ordered by TComparison<T>. }
+  TPriorityQueue<T> = class
+    FData:     ^T;
+    FCount:    Int;
+    FCapacity: Int;
+    FCompare:  TComparison<T>;
+    procedure Grow;
+    procedure SiftUp(AIdx: Int);
+    procedure SiftDown(AIdx: Int);
+    constructor Create(ACompare: TComparison<T>);
+    destructor Destroy; override;
+    procedure Push(Value: T);
+    function  Pop: T;
+    function  Peek: T;
+    procedure Clear;
+    function  IsEmpty: Boolean;
+    property Count: Int read FCount;
+  end;
+
 { Key hashing for the generic containers.  Monomorphisation resolves
   GCHashOf(Key) against these overloads per instantiation, so each key type
   gets a content-appropriate hash: strings hash their bytes (matching the
@@ -1924,6 +1962,294 @@ begin
   Self.FValues   := nil;
   Self.FCount    := 0;
   Self.FCapacity := 0
+end;
+
+{ ------------------------------------------------------------------ }
+{ THashSet<T>                                                          }
+{ ------------------------------------------------------------------ }
+
+procedure THashSet<T>.EnsureMap;
+begin
+  if Self.FMap = nil then
+    Self.FMap := TDictionary<T, Byte>.Create();
+end;
+
+constructor THashSet<T>.Create;
+begin
+  inherited Create();
+  Self.FMap := TDictionary<T, Byte>.Create();
+end;
+
+destructor THashSet<T>.Destroy;
+begin
+  if Self.FMap <> nil then
+  begin
+    Self.FMap.Free();
+    Self.FMap := nil;
+  end;
+  inherited Destroy();
+end;
+
+function THashSet<T>.Add(Value: T): Boolean;
+begin
+  Self.EnsureMap();
+  if Self.FMap.ContainsKey(Value) then
+    Exit(False);
+  Self.FMap.Add(Value, 1);
+  Result := True;
+end;
+
+function THashSet<T>.Remove(const Value: T): Boolean;
+begin
+  if (Self.FMap = nil) or (not Self.FMap.ContainsKey(Value)) then
+    Exit(False);
+  Self.FMap.Remove(Value);
+  Result := True;
+end;
+
+function THashSet<T>.Contains(const Value: T): Boolean;
+begin
+  if Self.FMap = nil then Exit(False);
+  Result := Self.FMap.ContainsKey(Value);
+end;
+
+procedure THashSet<T>.Clear;
+begin
+  if Self.FMap <> nil then
+    Self.FMap.Free();
+  Self.FMap := TDictionary<T, Byte>.Create();
+end;
+
+function THashSet<T>.GetCount: Int;
+begin
+  if Self.FMap = nil then Exit(0);
+  Result := Self.FMap.Count;
+end;
+
+function THashSet<T>.IsEmpty: Boolean;
+begin
+  Result := Self.GetCount() = 0;
+end;
+
+function THashSet<T>.ToList: TList<T>;
+begin
+  Self.EnsureMap();
+  Result := Self.FMap.Keys();
+end;
+
+procedure THashSet<T>.UnionWith(AOther: THashSet<T>);
+var
+  Items: TList<T>;
+  I: Int;
+begin
+  if AOther = nil then Exit;
+  Items := AOther.ToList();
+  try
+    for I := 0 to Items.Count - 1 do
+      Self.Add(Items[I]);
+  finally
+    Items.Free();
+  end;
+end;
+
+procedure THashSet<T>.IntersectWith(AOther: THashSet<T>);
+var
+  Mine: TList<T>;
+  I: Int;
+begin
+  if AOther = nil then
+  begin
+    Self.Clear();
+    Exit;
+  end;
+  Mine := Self.ToList();
+  try
+    for I := 0 to Mine.Count - 1 do
+      if not AOther.Contains(Mine[I]) then
+        Self.Remove(Mine[I]);
+  finally
+    Mine.Free();
+  end;
+end;
+
+procedure THashSet<T>.ExceptWith(AOther: THashSet<T>);
+var
+  Items: TList<T>;
+  I: Int;
+begin
+  if AOther = nil then Exit;
+  Items := AOther.ToList();
+  try
+    for I := 0 to Items.Count - 1 do
+      Self.Remove(Items[I]);
+  finally
+    Items.Free();
+  end;
+end;
+
+{ ------------------------------------------------------------------ }
+{ TPriorityQueue<T>                                                    }
+{ ------------------------------------------------------------------ }
+
+constructor TPriorityQueue<T>.Create(ACompare: TComparison<T>);
+begin
+  inherited Create();
+  Self.FData := nil;
+  Self.FCount := 0;
+  Self.FCapacity := 0;
+  Self.FCompare := ACompare;
+end;
+
+procedure TPriorityQueue<T>.Grow;
+var
+  NewCap, I: Int;
+  NewBuf, SrcP, DstP: ^T;
+  EmptyVal: T;
+begin
+  if Self.FCapacity = 0 then NewCap := 8
+  else NewCap := Self.FCapacity * 2;
+  NewBuf := GetMem(NewCap * SizeOf(T));
+  FillByte(NewBuf^, NewCap * SizeOf(T), 0);
+  if Self.FData <> nil then
+  begin
+    I := 0;
+    while I < Self.FCount do
+    begin
+      SrcP := Pointer(Self.FData) + I * SizeOf(T);
+      DstP := Pointer(NewBuf) + I * SizeOf(T);
+      DstP^ := SrcP^;
+      SrcP^ := EmptyVal;
+      Inc(I);
+    end;
+    FreeMem(Self.FData);
+  end;
+  Self.FData := NewBuf;
+  Self.FCapacity := NewCap;
+end;
+
+procedure TPriorityQueue<T>.SiftUp(AIdx: Int);
+var
+  PIdx: Int;
+  CurP, ParP: ^T;
+  Tmp: T;
+begin
+  while AIdx > 0 do
+  begin
+    PIdx := (AIdx - 1) div 2;
+    CurP := Pointer(Self.FData) + AIdx * SizeOf(T);
+    ParP := Pointer(Self.FData) + PIdx * SizeOf(T);
+    if Self.FCompare(CurP^, ParP^) >= 0 then Break;
+    Tmp := CurP^;
+    CurP^ := ParP^;
+    ParP^ := Tmp;
+    AIdx := PIdx;
+  end;
+end;
+
+procedure TPriorityQueue<T>.SiftDown(AIdx: Int);
+var
+  LIdx, RIdx, Best: Int;
+  CurP, LP, RP, BP: ^T;
+  Tmp: T;
+begin
+  while True do
+  begin
+    LIdx := AIdx * 2 + 1;
+    if LIdx >= Self.FCount then Break;
+    RIdx := LIdx + 1;
+    Best := LIdx;
+    if RIdx < Self.FCount then
+    begin
+      LP := Pointer(Self.FData) + LIdx * SizeOf(T);
+      RP := Pointer(Self.FData) + RIdx * SizeOf(T);
+      if Self.FCompare(RP^, LP^) < 0 then
+        Best := RIdx;
+    end;
+    CurP := Pointer(Self.FData) + AIdx * SizeOf(T);
+    BP := Pointer(Self.FData) + Best * SizeOf(T);
+    if Self.FCompare(CurP^, BP^) <= 0 then Break;
+    Tmp := CurP^;
+    CurP^ := BP^;
+    BP^ := Tmp;
+    AIdx := Best;
+  end;
+end;
+
+procedure TPriorityQueue<T>.Push(Value: T);
+var
+  DstP: ^T;
+begin
+  if Self.FCount = Self.FCapacity then
+    Self.Grow();
+  DstP := Pointer(Self.FData) + Self.FCount * SizeOf(T);
+  DstP^ := Value;
+  Self.FCount := Self.FCount + 1;
+  Self.SiftUp(Self.FCount - 1);
+end;
+
+function TPriorityQueue<T>.Pop: T;
+var
+  FirstP, LastP: ^T;
+  EmptyVal: T;
+begin
+  if Self.FCount = 0 then
+    raise EListError.Create('TPriorityQueue.Pop: queue is empty');
+  FirstP := Pointer(Self.FData);
+  Result := FirstP^;
+  Self.FCount := Self.FCount - 1;
+  if Self.FCount > 0 then
+  begin
+    LastP := Pointer(Self.FData) + Self.FCount * SizeOf(T);
+    FirstP^ := LastP^;
+    LastP^ := EmptyVal;
+    Self.SiftDown(0);
+  end
+  else
+    FirstP^ := EmptyVal;
+end;
+
+function TPriorityQueue<T>.Peek: T;
+var
+  FirstP: ^T;
+begin
+  if Self.FCount = 0 then
+    raise EListError.Create('TPriorityQueue.Peek: queue is empty');
+  FirstP := Pointer(Self.FData);
+  Result := FirstP^;
+end;
+
+procedure TPriorityQueue<T>.Clear;
+var
+  I: Int;
+  Slot: ^T;
+  EmptyVal: T;
+begin
+  I := 0;
+  while I < Self.FCount do
+  begin
+    Slot := Pointer(Self.FData) + I * SizeOf(T);
+    Slot^ := EmptyVal;
+    Inc(I);
+  end;
+  Self.FCount := 0;
+end;
+
+function TPriorityQueue<T>.IsEmpty: Boolean;
+begin
+  Result := Self.FCount = 0;
+end;
+
+destructor TPriorityQueue<T>.Destroy;
+begin
+  Self.Clear();
+  Self.FCompare := nil;
+  if Self.FData <> nil then
+  begin
+    FreeMem(Self.FData);
+    Self.FData := nil;
+  end;
+  Self.FCapacity := 0;
+  inherited Destroy();
 end;
 
 end.

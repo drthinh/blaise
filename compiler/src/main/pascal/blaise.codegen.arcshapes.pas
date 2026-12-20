@@ -455,6 +455,20 @@ begin
     ASet.AddStrings(ADecl.BlockEnvCaptured);
 end;
 
+function IsPureAppendRhs(AExpr: TASTExpr): Boolean;
+begin
+  if AExpr = nil then Exit(False);
+  if AExpr is TStringLiteral then Exit(True);
+  if AExpr is TIdentExpr then
+    Exit((not TIdentExpr(AExpr).IsImplicitSelfMethod) and
+         (TIdentExpr(AExpr).LoweredExpr = nil));
+  if AExpr is TBinaryExpr then
+    Exit((TBinaryExpr(AExpr).LoweredCall = nil) and
+         IsPureAppendRhs(TBinaryExpr(AExpr).Left) and
+         IsPureAppendRhs(TBinaryExpr(AExpr).Right));
+  Result := False;
+end;
+
 function InPlaceAppendTail(AAsgn: TAssignment; AReachable: TStringList): TASTExpr;
 var
   BE: TBinaryExpr;
@@ -463,7 +477,7 @@ begin
   Result := nil;
   if (AAsgn.ResolvedLhsType = nil) or (AAsgn.ResolvedLhsType.Kind <> tyString) then
     Exit;
-  if (AAsgn.SetterCall <> nil) or AAsgn.IsVarParam or AAsgn.IsGlobal or
+  if (AAsgn.SetterCall <> nil) or AAsgn.IsVarParam or
      AAsgn.IsThreadVar or AAsgn.IsWeakLhs or AAsgn.IsUnretainedLhs or
      (AAsgn.ImplicitSelfField <> nil) or (AAsgn.QualifierUnit <> '') then
     Exit;
@@ -477,12 +491,19 @@ begin
     Exit;
   if not (BE.Left is TIdentExpr) then Exit;
   L := TIdentExpr(BE.Left);
-  if not SameText(L.Name, AAsgn.Name) or L.IsGlobal or L.IsThreadVar or
-     L.IsConstant or L.IsImplicitSelf or L.IsImplicitSelfMethod or
-     (L.ParamMode <> pmNone) or (L.LoweredExpr <> nil) or
-     (L.QualifierUnit <> '') then
+  if not SameText(L.Name, AAsgn.Name) or (L.IsGlobal <> AAsgn.IsGlobal) or
+     L.IsThreadVar or L.IsConstant or L.IsImplicitSelf or
+     L.IsImplicitSelfMethod or (L.ParamMode <> pmNone) or
+     (L.LoweredExpr <> nil) or (L.QualifierUnit <> '') then
     Exit;
-  if (AReachable <> nil) and (AReachable.IndexOf(AAsgn.Name) >= 0) then Exit;
+  if AAsgn.IsGlobal then
+  begin
+    if not IsPureAppendRhs(BE.Right) then Exit;
+  end
+  else
+  begin
+    if (AReachable <> nil) and (AReachable.IndexOf(AAsgn.Name) >= 0) then Exit;
+  end;
   Result := BE.Right;
 end;
 

@@ -137,6 +137,84 @@ type
     function ProcPollRead(AFds: Pointer; ACount, ATimeoutMs: Int32;
       AReady: Pointer): Int32; override;
   end;
+{ Flat platform primitives (linker-GC friendly; no vtable pinning) }
+function _Plat_FileExists(const APath: string): Boolean;
+procedure _Plat_DeleteFile(const APath: string);
+function _Plat_RenameFile(const AOldPath, ANewPath: string): Boolean;
+function _Plat_ReadFile(const APath: string): string;
+function _Plat_WriteFile(const APath, AContent: string): Int32;
+function _Plat_AppendFile(const APath, AContent: string): Int32;
+function _Plat_FileAge(const APath: string): Int64;
+function _Plat_DirectoryExists(const APath: string): Boolean;
+function _Plat_PathKind(const APath: string; AFollowLinks: Boolean): Int32;
+function _Plat_ForceDirectories(const APath: string): Boolean;
+function _Plat_RemoveDir(const APath: string): Boolean;
+function _Plat_GetCurrentDir: string;
+function _Plat_SetCurrentDir(const APath: string): Boolean;
+function _Plat_ListDir(const APath: string): string;
+function _Plat_GetTempDir: string;
+function _Plat_GetTempFileName(const ADir, APrefix: string): string;
+function _Plat_GetProcessID: Int32;
+function _Plat_ReadLink(const APath: string): string;
+function _Plat_MakeExecutable(const APath: string): Boolean;
+function _Plat_RandomBytes(ABuf: Pointer; ACount: Int): Boolean;
+function _Plat_GetEnvVar(const AName: string): string;
+procedure _Plat_Sleep(AMilliseconds: Int32);
+procedure _Plat_Halt(AExitCode: Int32);
+function _Plat_Exec(const ACmd: string): Int32;
+function _Plat_ParamCount: Int32;
+function _Plat_ParamStr(AIndex: Int32): string;
+procedure _Plat_SysWriteStr(Fd: Int32; S: Pointer);
+procedure _Plat_SysWriteInt(Fd: Int32; N: Int32);
+procedure _Plat_SysWriteInt64(Fd: Int32; N: Int64);
+procedure _Plat_SysWriteUInt64(Fd: Int32; N: UInt64);
+procedure _Plat_SysWriteDouble(Fd: Int32; V: Float64);
+procedure _Plat_SysWriteSingle(Fd: Int32; V: Float32);
+procedure _Plat_SysWriteBool(Fd: Int32; B: Boolean);
+procedure _Plat_SysWriteNewline(Fd: Int32);
+function _Plat_FdOpenRead(Path: Pointer): Int32;
+function _Plat_FdOpenWrite(Path: Pointer): Int32;
+function _Plat_FdOpenAppend(Path: Pointer): Int32;
+function _Plat_FdRead(Fd: Int32; Buf: Pointer; Count: Int): Int;
+function _Plat_FdWrite(Fd: Int32; Buf: Pointer; Count: Int): Int;
+function _Plat_FdSeek(Fd: Int32; Offset: Int64; Origin: Int32): Int64;
+function _Plat_FdSize(Fd: Int32): Int64;
+procedure _Plat_FdClose(Fd: Int32);
+function _Plat_FsClose(Fd: Int32): Int32;
+function _Plat_FsUnlink(const APath: string): Int32;
+function _Plat_FsRmdir(const APath: string): Int32;
+function _Plat_FsMkdir(const APath: string; AMode: Int32): Int32;
+function _Plat_FsRename(const AOldPath, ANewPath: string): Int32;
+function _Plat_FsChmod(const APath: string; AMode: Int32): Int32;
+function _Plat_FsSymlink(const ATarget, ALinkPath: string): Int32;
+function _Plat_FsReadlink(const APath: string; ABuf: Pointer; ASize: Int64): Int64;
+function _Plat_FsAccess(const APath: string; AMode: Int32): Int32;
+function _Plat_FsSetModified(const APath: string; ASec, ANSec: Int64): Int32;
+function _Plat_FsIsHidden(const APath: string): Boolean;
+function _Plat_FsMoveToTrash(const APath: string): Int32;
+function _Plat_IsTerminal(AFd: Int32): Boolean;
+function _Plat_TimeNow: Int64;
+function _Plat_TimeLocalOffsetSecs: Int32;
+procedure _Plat_TimeSplit(Nanos: Int64; out Year, Month, Day, Hour, Min, Sec, NSec: Int32);
+function _Plat_TimeJoin(Year, Month, Day, Hour, Min, Sec, NSec: Int32): Int64;
+function _Plat_TimeIsLeapYear(Year: Int32): Int32;
+function _Plat_TimeDaysInMonth(Year, Month: Int32): Int32;
+function _Plat_ProcessCreate: Pointer;
+procedure _Plat_ProcessSetExe(Proc: Pointer; ExeStr: Pointer);
+procedure _Plat_ProcessAddArg(Proc: Pointer; ArgStr: Pointer);
+procedure _Plat_ProcessExecute(Proc: Pointer);
+function _Plat_ProcessRunning(Proc: Pointer): Int32;
+function _Plat_ProcessReadOutput(Proc: Pointer): Pointer;
+procedure _Plat_ProcessWaitOnExit(Proc: Pointer);
+function _Plat_ProcessExitCode(Proc: Pointer): Int32;
+procedure _Plat_ProcessFree(Proc: Pointer);
+function _Plat_ProcSpawn(const AExe, AArgs, AEnv, ACwd: string; AUseEnv: Int32; AFds, AChild: Pointer): Int32;
+function _Plat_ProcWait(AChild: Int64; ABlock: Int32; AExitCode: Pointer): Int32;
+function _Plat_ProcSignal(AChild: Int64; AForce: Int32): Int32;
+function _Plat_ProcPid(AChild: Int64): Int32;
+procedure _Plat_ProcRelease(AChild: Int64);
+function _Plat_ProcPollRead(AFds: Pointer; ACount, ATimeoutMs: Int32; AReady: Pointer): Int32;
+
 
 { ------------------------------------------------------------------ }
 { POSIX libc bindings                                                  }
@@ -500,7 +578,7 @@ type
 { TRtlPlatformPosix — File operations                                 }
 { ================================================================== }
 
-function TRtlPlatformPosix.FileExists(const APath: string): Boolean;
+function _Plat_FileExists(const APath: string): Boolean;
 var
   Fd: Int;
 begin
@@ -510,17 +588,17 @@ begin
   Result := True;
 end;
 
-procedure TRtlPlatformPosix.DeleteFile(const APath: string);
+procedure _Plat_DeleteFile(const APath: string);
 begin
   libc_unlink(StrData(Pointer(APath)));
 end;
 
-function TRtlPlatformPosix.RenameFile(const AOldPath, ANewPath: string): Boolean;
+function _Plat_RenameFile(const AOldPath, ANewPath: string): Boolean;
 begin
   Result := libc_rename(StrData(Pointer(AOldPath)), StrData(Pointer(ANewPath))) = 0;
 end;
 
-function TRtlPlatformPosix.ReadFile(const APath: string): string;
+function _Plat_ReadFile(const APath: string): string;
 var
   Fd:   Int;
   St:   TStatBuf;
@@ -596,19 +674,19 @@ begin
   libc_close(Fd);
 end;
 
-function TRtlPlatformPosix.WriteFile(const APath, AContent: string): Int32;
+function _Plat_WriteFile(const APath, AContent: string): Int32;
 begin
   Result := WriteWithFlags(APath, AContent, GPlatformLayout.O_WRONLY() or
     GPlatformLayout.O_CREAT() or GPlatformLayout.O_TRUNC());
 end;
 
-function TRtlPlatformPosix.AppendFile(const APath, AContent: string): Int32;
+function _Plat_AppendFile(const APath, AContent: string): Int32;
 begin
   Result := WriteWithFlags(APath, AContent, GPlatformLayout.O_WRONLY() or
     GPlatformLayout.O_CREAT() or GPlatformLayout.O_APPEND());
 end;
 
-function TRtlPlatformPosix.FileAge(const APath: string): Int64;
+function _Plat_FileAge(const APath: string): Int64;
 var
   St: TStatBuf;
 begin
@@ -620,7 +698,7 @@ end;
 { TRtlPlatformPosix — Directory operations                            }
 { ================================================================== }
 
-function TRtlPlatformPosix.DirectoryExists(const APath: string): Boolean;
+function _Plat_DirectoryExists(const APath: string): Boolean;
 var
   St: TStatBuf;
 begin
@@ -628,7 +706,7 @@ begin
   Result := (GPlatformLayout.StatMode(@St) and GPlatformLayout.S_IFMT()) = GPlatformLayout.S_IFDIR();
 end;
 
-function TRtlPlatformPosix.PathKind(const APath: string; AFollowLinks: Boolean): Int32;
+function _Plat_PathKind(const APath: string; AFollowLinks: Boolean): Int32;
 var
   St:   TStatBuf;
   Rc:   Int;
@@ -650,7 +728,7 @@ begin
     Result := 4;
 end;
 
-function TRtlPlatformPosix.ForceDirectories(const APath: string): Boolean;
+function _Plat_ForceDirectories(const APath: string): Boolean;
 var
   P:     PChar;
   Buf:   array[0..4095] of Byte;
@@ -690,13 +768,13 @@ begin
   Result := True;
 end;
 
-function TRtlPlatformPosix.RemoveDir(const APath: string): Boolean;
+function _Plat_RemoveDir(const APath: string): Boolean;
 begin
   libc_rmdir(StrData(Pointer(APath)));
   Result := True;
 end;
 
-function TRtlPlatformPosix.GetCurrentDir: string;
+function _Plat_GetCurrentDir: string;
 var
   Buf:       array[0..4095] of Byte;
   CWD:       PChar;
@@ -716,12 +794,12 @@ begin
   Result := StrAdopt(R);
 end;
 
-function TRtlPlatformPosix.SetCurrentDir(const APath: string): Boolean;
+function _Plat_SetCurrentDir(const APath: string): Boolean;
 begin
   Result := libc_chdir(StrData(Pointer(APath))) = 0;
 end;
 
-function TRtlPlatformPosix.ListDir(const APath: string): string;
+function _Plat_ListDir(const APath: string): string;
 const
   BufSize = 32768;
 var
@@ -827,7 +905,7 @@ end;
 { TRtlPlatformPosix — OS utilities                                    }
 { ================================================================== }
 
-function TRtlPlatformPosix.GetTempDir: string;
+function _Plat_GetTempDir: string;
 var
   Tmp:       PChar;
   Len:       Int;
@@ -846,7 +924,7 @@ begin
   Result := StrAdopt(R);
 end;
 
-function TRtlPlatformPosix.GetTempFileName(const ADir, APrefix: string): string;
+function _Plat_GetTempFileName(const ADir, APrefix: string): string;
 var
   DStr:      PChar;
   PStr:      PChar;
@@ -900,12 +978,12 @@ begin
   _BlaiseFreeMem(Tmpl);
 end;
 
-function TRtlPlatformPosix.GetProcessID: Int32;
+function _Plat_GetProcessID: Int32;
 begin
   Result := libc_getpid();
 end;
 
-function TRtlPlatformPosix.ReadLink(const APath: string): string;
+function _Plat_ReadLink(const APath: string): string;
 var
   Buf: array[0..4095] of Byte;
   N: Int64;
@@ -921,7 +999,7 @@ end;
 { getentropy is the one CSPRNG call every POSIX target has (glibc 2.25+,
   FreeBSD 12+, macOS 10.12+, and the static leaves); it fills at most 256
   bytes a call. }
-function TRtlPlatformPosix.RandomBytes(ABuf: Pointer; ACount: Int): Boolean;
+function _Plat_RandomBytes(ABuf: Pointer; ACount: Int): Boolean;
 var
   Done, N: Int;
 begin
@@ -938,13 +1016,13 @@ begin
   Result := True;
 end;
 
-function TRtlPlatformPosix.MakeExecutable(const APath: string): Boolean;
+function _Plat_MakeExecutable(const APath: string): Boolean;
 begin
   { 0o755: rwxr-xr-x }
   Result := libc_chmod(StrData(Pointer(APath)), 493) = 0;
 end;
 
-function TRtlPlatformPosix.GetEnvVar(const AName: string): string;
+function _Plat_GetEnvVar(const AName: string): string;
 var
   Val: PChar;
 begin
@@ -953,7 +1031,7 @@ begin
   Result := StrAdopt(StrFromCStr(Val));
 end;
 
-procedure TRtlPlatformPosix.Sleep(AMilliseconds: Int32);
+procedure _Plat_Sleep(AMilliseconds: Int32);
 var
   Ts: TTimeSpec;
 begin
@@ -962,12 +1040,12 @@ begin
   libc_nanosleep(@Ts, nil);
 end;
 
-procedure TRtlPlatformPosix.Halt(AExitCode: Int32);
+procedure _Plat_Halt(AExitCode: Int32);
 begin
   libc_exit(AExitCode);
 end;
 
-function TRtlPlatformPosix.Exec(const ACmd: string): Int32;
+function _Plat_Exec(const ACmd: string): Int32;
 var
   Status: Int32;
 begin
@@ -984,7 +1062,7 @@ begin
     Result := 128 + (Status and $7F);
 end;
 
-function TRtlPlatformPosix.ParamCount: Int32;
+function _Plat_ParamCount: Int32;
 begin
   if GArgC > 0 then
     Result := GArgC - 1
@@ -992,7 +1070,7 @@ begin
     Result := 0;
 end;
 
-function TRtlPlatformPosix.ParamStr(AIndex: Int32): string;
+function _Plat_ParamStr(AIndex: Int32): string;
 var
   Slot: TPCharArray;
 begin
@@ -1006,7 +1084,7 @@ end;
 { TRtlPlatformPosix — Console I/O                                     }
 { ================================================================== }
 
-procedure TRtlPlatformPosix.SysWriteStr(Fd: Int32; S: Pointer);
+procedure _Plat_SysWriteStr(Fd: Int32; S: Pointer);
 var
   Len: Int64;
 begin
@@ -1016,7 +1094,7 @@ begin
   WriteAllToFd(Fd, PChar(S), Len);
 end;
 
-procedure TRtlPlatformPosix.SysWriteNewline(Fd: Int32);
+procedure _Plat_SysWriteNewline(Fd: Int32);
 var
   NL: array[0..0] of Byte;
 begin
@@ -1024,7 +1102,7 @@ begin
   WriteAllToFd(Fd, PChar(@NL[0]), 1);
 end;
 
-procedure TRtlPlatformPosix.SysWriteInt(Fd: Int32; N: Int32);
+procedure _Plat_SysWriteInt(Fd: Int32; N: Int32);
 var
   S: Pointer;
   Len: Int64;
@@ -1036,7 +1114,7 @@ begin
   _StringRelease(S);
 end;
 
-procedure TRtlPlatformPosix.SysWriteInt64(Fd: Int32; N: Int64);
+procedure _Plat_SysWriteInt64(Fd: Int32; N: Int64);
 var
   S: Pointer;
   Len: Int64;
@@ -1048,7 +1126,7 @@ begin
   _StringRelease(S);
 end;
 
-procedure TRtlPlatformPosix.SysWriteUInt64(Fd: Int32; N: UInt64);
+procedure _Plat_SysWriteUInt64(Fd: Int32; N: UInt64);
 var
   S: Pointer;
   Len: Int64;
@@ -1060,7 +1138,7 @@ begin
   _StringRelease(S);
 end;
 
-procedure TRtlPlatformPosix.SysWriteDouble(Fd: Int32; V: Float64);
+procedure _Plat_SysWriteDouble(Fd: Int32; V: Float64);
 var
   S: Pointer;
   Len: Int64;
@@ -1072,7 +1150,7 @@ begin
   _StringRelease(S);
 end;
 
-procedure TRtlPlatformPosix.SysWriteSingle(Fd: Int32; V: Float32);
+procedure _Plat_SysWriteSingle(Fd: Int32; V: Float32);
 var
   S: Pointer;
   Len: Int64;
@@ -1084,7 +1162,7 @@ begin
   _StringRelease(S);
 end;
 
-procedure TRtlPlatformPosix.SysWriteBool(Fd: Int32; B: Boolean);
+procedure _Plat_SysWriteBool(Fd: Int32; B: Boolean);
 var
   Buf: array[0..4] of Byte;
 begin
@@ -1104,34 +1182,34 @@ end;
 { TRtlPlatformPosix — File-descriptor primitives                      }
 { ================================================================== }
 
-function TRtlPlatformPosix.FdOpenRead(Path: Pointer): Int32;
+function _Plat_FdOpenRead(Path: Pointer): Int32;
 begin
   Result := libc_open2(StrData(Path), GPlatformLayout.O_RDONLY());
 end;
 
-function TRtlPlatformPosix.FdOpenWrite(Path: Pointer): Int32;
+function _Plat_FdOpenWrite(Path: Pointer): Int32;
 begin
   Result := libc_open(StrData(Path), GPlatformLayout.O_WRONLY() or GPlatformLayout.O_CREAT() or GPlatformLayout.O_TRUNC(), 420);
 end;
 
-function TRtlPlatformPosix.FdOpenAppend(Path: Pointer): Int32;
+function _Plat_FdOpenAppend(Path: Pointer): Int32;
 begin
   Result := libc_open(StrData(Path), GPlatformLayout.O_WRONLY() or GPlatformLayout.O_CREAT() or GPlatformLayout.O_APPEND(), 420);
 end;
 
-function TRtlPlatformPosix.FdRead(Fd: Int32; Buf: Pointer; Count: Int): Int;
+function _Plat_FdRead(Fd: Int32; Buf: Pointer; Count: Int): Int;
 begin
   if (Fd < 0) or (Count <= 0) then begin Result := 0; Exit end;
   Result := libc_read(Fd, Buf, Count);
 end;
 
-function TRtlPlatformPosix.FdWrite(Fd: Int32; Buf: Pointer; Count: Int): Int;
+function _Plat_FdWrite(Fd: Int32; Buf: Pointer; Count: Int): Int;
 begin
   if (Fd < 0) or (Count <= 0) then begin Result := 0; Exit end;
   Result := libc_write(Fd, Buf, Count);
 end;
 
-function TRtlPlatformPosix.FdSeek(Fd: Int32; Offset: Int64; Origin: Int32): Int64;
+function _Plat_FdSeek(Fd: Int32; Offset: Int64; Origin: Int32): Int64;
 var
   Whence: Int;
 begin
@@ -1144,7 +1222,7 @@ begin
   Result := libc_lseek(Fd, Offset, Whence);
 end;
 
-function TRtlPlatformPosix.FdSize(Fd: Int32): Int64;
+function _Plat_FdSize(Fd: Int32): Int64;
 var
   St: TStatBuf;
 begin
@@ -1152,7 +1230,7 @@ begin
   Result := GPlatformLayout.StatSize(@St);
 end;
 
-procedure TRtlPlatformPosix.FdClose(Fd: Int32);
+procedure _Plat_FdClose(Fd: Int32);
 begin
   if Fd >= 0 then libc_close(Fd);
 end;
@@ -1161,48 +1239,48 @@ end;
 { TRtlPlatformPosix — POSIX-shaped file-system calls                  }
 { ================================================================== }
 
-function TRtlPlatformPosix.FsClose(Fd: Int32): Int32;
+function _Plat_FsClose(Fd: Int32): Int32;
 begin
   Result := libc_close(Fd);
 end;
 
-function TRtlPlatformPosix.FsUnlink(const APath: string): Int32;
+function _Plat_FsUnlink(const APath: string): Int32;
 begin
   Result := libc_unlink(StrData(Pointer(APath)));
 end;
 
-function TRtlPlatformPosix.FsRmdir(const APath: string): Int32;
+function _Plat_FsRmdir(const APath: string): Int32;
 begin
   Result := libc_rmdir(StrData(Pointer(APath)));
 end;
 
-function TRtlPlatformPosix.FsMkdir(const APath: string; AMode: Int32): Int32;
+function _Plat_FsMkdir(const APath: string; AMode: Int32): Int32;
 begin
   Result := libc_mkdir(StrData(Pointer(APath)), AMode);
 end;
 
-function TRtlPlatformPosix.FsRename(const AOldPath, ANewPath: string): Int32;
+function _Plat_FsRename(const AOldPath, ANewPath: string): Int32;
 begin
   Result := libc_rename(StrData(Pointer(AOldPath)), StrData(Pointer(ANewPath)));
 end;
 
-function TRtlPlatformPosix.FsChmod(const APath: string; AMode: Int32): Int32;
+function _Plat_FsChmod(const APath: string; AMode: Int32): Int32;
 begin
   Result := libc_chmod(StrData(Pointer(APath)), AMode);
 end;
 
-function TRtlPlatformPosix.FsSymlink(const ATarget, ALinkPath: string): Int32;
+function _Plat_FsSymlink(const ATarget, ALinkPath: string): Int32;
 begin
   Result := libc_symlink(StrData(Pointer(ATarget)), StrData(Pointer(ALinkPath)));
 end;
 
-function TRtlPlatformPosix.FsReadlink(const APath: string; ABuf: Pointer;
+function _Plat_FsReadlink(const APath: string; ABuf: Pointer;
   ASize: Int64): Int64;
 begin
   Result := libc_readlink(StrData(Pointer(APath)), PChar(ABuf), ASize);
 end;
 
-function TRtlPlatformPosix.FsAccess(const APath: string; AMode: Int32): Int32;
+function _Plat_FsAccess(const APath: string; AMode: Int32): Int32;
 begin
   Result := libc_access(StrData(Pointer(APath)), AMode);
 end;
@@ -1211,7 +1289,7 @@ end;
   write permission, and a directory opens read-only too.  A failing futimens
   result is returned after the close, which leaves its errno alone on
   success. }
-function TRtlPlatformPosix.FsSetModified(const APath: string;
+function _Plat_FsSetModified(const APath: string;
   ASec, ANSec: Int64): Int32;
 var
   Fd: Int32;
@@ -1230,18 +1308,18 @@ end;
 
 { No hidden attribute: a name starting with '.' is hidden, which IO.Files
   checks. }
-function TRtlPlatformPosix.FsIsHidden(const APath: string): Boolean;
+function _Plat_FsIsHidden(const APath: string): Boolean;
 begin
   Result := False;
 end;
 
 { No trash of the system's own: IO.Files uses the desktop's trash folder. }
-function TRtlPlatformPosix.FsMoveToTrash(const APath: string): Int32;
+function _Plat_FsMoveToTrash(const APath: string): Int32;
 begin
   Result := -1;
 end;
 
-function TRtlPlatformPosix.IsTerminal(AFd: Int32): Boolean;
+function _Plat_IsTerminal(AFd: Int32): Boolean;
 begin
   Result := (AFd >= 0) and (libc_isatty(AFd) = 1);
 end;
@@ -1250,7 +1328,7 @@ end;
 { TRtlPlatformPosix — Date/Time                                       }
 { ================================================================== }
 
-function TRtlPlatformPosix.TimeNow: Int64;
+function _Plat_TimeNow: Int64;
 var
   Ts: TTimeSpec;
 begin
@@ -1258,7 +1336,7 @@ begin
   Result := Ts.Sec * NS_PER_SEC + Ts.NSec;
 end;
 
-function TRtlPlatformPosix.TimeLocalOffsetSecs: Int32;
+function _Plat_TimeLocalOffsetSecs: Int32;
 var
   T:  Int64;
   Lt: TTm;
@@ -1268,7 +1346,7 @@ begin
   Result := Int32(Lt.GmtOff);
 end;
 
-procedure TRtlPlatformPosix.TimeSplit(Nanos: Int64;
+procedure _Plat_TimeSplit(Nanos: Int64;
   out Year, Month, Day, Hour, Min, Sec, NSec: Int32);
 var
   WholeSec: Int64;
@@ -1294,7 +1372,7 @@ begin
   NSec  := NanoPart;
 end;
 
-function TRtlPlatformPosix.TimeJoin(Year, Month, Day,
+function _Plat_TimeJoin(Year, Month, Day,
   Hour, Min, Sec, NSec: Int32): Int64;
 var
   Tm:    TTm;
@@ -1314,7 +1392,7 @@ begin
   Result := Epoch * NS_PER_SEC + Int64(NSec);
 end;
 
-function TRtlPlatformPosix.TimeIsLeapYear(Year: Int32): Int32;
+function _Plat_TimeIsLeapYear(Year: Int32): Int32;
 begin
   if ((Year mod 4 = 0) and ((Year mod 100 <> 0) or (Year mod 400 = 0))) then
     Result := 1
@@ -1322,11 +1400,11 @@ begin
     Result := 0;
 end;
 
-function TRtlPlatformPosix.TimeDaysInMonth(Year, Month: Int32): Int32;
+function _Plat_TimeDaysInMonth(Year, Month: Int32): Int32;
 const
   Days: array[1..12] of Int32 = (31,28,31,30,31,30,31,31,30,31,30,31);
 begin
-  if (Month = 2) and (Self.TimeIsLeapYear(Year) = 1) then
+  if (Month = 2) and (_Plat_TimeIsLeapYear(Year) = 1) then
     Result := 29
   else
     Result := Days[Month];
@@ -1336,7 +1414,7 @@ end;
 { TRtlPlatformPosix — Process management                              }
 { ================================================================== }
 
-function TRtlPlatformPosix.ProcessCreate: Pointer;
+function _Plat_ProcessCreate: Pointer;
 var
   P:    PBlaiseProcess;
   PB:   PChar;
@@ -1351,7 +1429,7 @@ begin
   Result := P;
 end;
 
-procedure TRtlPlatformPosix.ProcessSetExe(Proc: Pointer; ExeStr: Pointer);
+procedure _Plat_ProcessSetExe(Proc: Pointer; ExeStr: Pointer);
 var
   P: PBlaiseProcess;
 begin
@@ -1360,7 +1438,7 @@ begin
   P^.Exe := StrDup(StrData(ExeStr));
 end;
 
-procedure TRtlPlatformPosix.ProcessAddArg(Proc: Pointer; ArgStr: Pointer);
+procedure _Plat_ProcessAddArg(Proc: Pointer; ArgStr: Pointer);
 var
   P:       PBlaiseProcess;
   NewCap:  Int;
@@ -1383,7 +1461,7 @@ begin
   Inc(P^.ArgC);
 end;
 
-procedure TRtlPlatformPosix.ProcessExecute(Proc: Pointer);
+procedure _Plat_ProcessExecute(Proc: Pointer);
 var
   P:     PBlaiseProcess;
   Fds:   array[0..1] of Int32;
@@ -1432,7 +1510,7 @@ begin
   P^.Waited := 0;
 end;
 
-function TRtlPlatformPosix.ProcessRunning(Proc: Pointer): Int32;
+function _Plat_ProcessRunning(Proc: Pointer): Int32;
 var
   P:      PBlaiseProcess;
   Status: Int;
@@ -1458,7 +1536,7 @@ begin
     Result := 0;
 end;
 
-function TRtlPlatformPosix.ProcessReadOutput(Proc: Pointer): Pointer;
+function _Plat_ProcessReadOutput(Proc: Pointer): Pointer;
 var
   P:   PBlaiseProcess;
   Buf: array[0..4095] of Byte;
@@ -1481,7 +1559,7 @@ begin
   Result := R;
 end;
 
-procedure TRtlPlatformPosix.ProcessWaitOnExit(Proc: Pointer);
+procedure _Plat_ProcessWaitOnExit(Proc: Pointer);
 var
   P:      PBlaiseProcess;
   Status: Int;
@@ -1497,12 +1575,12 @@ begin
   P^.Waited := 1;
 end;
 
-function TRtlPlatformPosix.ProcessExitCode(Proc: Pointer): Int32;
+function _Plat_ProcessExitCode(Proc: Pointer): Int32;
 begin
   Result := PBlaiseProcess(Proc)^.ExitCode;
 end;
 
-procedure TRtlPlatformPosix.ProcessFree(Proc: Pointer);
+procedure _Plat_ProcessFree(Proc: Pointer);
 var
   P:    PBlaiseProcess;
   I:    Int;
@@ -1733,7 +1811,7 @@ end;
   the status pipe, are close-on-exec: a stdin write end leaked into another
   child would keep this one from ever seeing the end of its input, and
   end-of-file on the status pipe is how the parent learns exec succeeded. }
-function TRtlPlatformPosix.ProcSpawn(const AExe, AArgs, AEnv, ACwd: string;
+function _Plat_ProcSpawn(const AExe, AArgs, AEnv, ACwd: string;
   AUseEnv: Int32; AFds, AChild: Pointer): Int32;
 var
   Pipes: array[0..7] of Int32;
@@ -1834,7 +1912,7 @@ begin
   Result := 0;
 end;
 
-function TRtlPlatformPosix.ProcWait(AChild: Int64; ABlock: Int32;
+function _Plat_ProcWait(AChild: Int64; ABlock: Int32;
   AExitCode: Pointer): Int32;
 var
   Status, R, Options: Int32;
@@ -1857,7 +1935,7 @@ begin
   Result := 1;
 end;
 
-function TRtlPlatformPosix.ProcSignal(AChild: Int64; AForce: Int32): Int32;
+function _Plat_ProcSignal(AChild: Int64; AForce: Int32): Int32;
 begin
   if AForce <> 0 then
     Result := libc_kill(Int32(AChild), SPAWN_SIGKILL)
@@ -1865,17 +1943,17 @@ begin
     Result := libc_kill(Int32(AChild), SPAWN_SIGTERM);
 end;
 
-function TRtlPlatformPosix.ProcPid(AChild: Int64): Int32;
+function _Plat_ProcPid(AChild: Int64): Int32;
 begin
   Result := Int32(AChild);
 end;
 
 { A process id holds nothing to let go of. }
-procedure TRtlPlatformPosix.ProcRelease(AChild: Int64);
+procedure _Plat_ProcRelease(AChild: Int64);
 begin
 end;
 
-function TRtlPlatformPosix.ProcPollRead(AFds: Pointer; ACount,
+function _Plat_ProcPollRead(AFds: Pointer; ACount,
   ATimeoutMs: Int32; AReady: Pointer): Int32;
 var
   Pfds: Pointer;
@@ -1910,6 +1988,389 @@ end;
 { Underscore ABI stubs                                                 }
 { ================================================================== }
 
+
+{ Thin vtable forwarders for callers that instantiate TRtlPlatformPosix explicitly }
+
+function TRtlPlatformPosix.FileExists(const APath: string): Boolean;
+begin
+  Result := _Plat_FileExists(APath);
+end;
+
+procedure TRtlPlatformPosix.DeleteFile(const APath: string);
+begin
+  _Plat_DeleteFile(APath);
+end;
+
+function TRtlPlatformPosix.RenameFile(const AOldPath, ANewPath: string): Boolean;
+begin
+  Result := _Plat_RenameFile(AOldPath, ANewPath);
+end;
+
+function TRtlPlatformPosix.ReadFile(const APath: string): string;
+begin
+  Result := _Plat_ReadFile(APath);
+end;
+
+function TRtlPlatformPosix.WriteFile(const APath, AContent: string): Int32;
+begin
+  Result := _Plat_WriteFile(APath, AContent);
+end;
+
+function TRtlPlatformPosix.AppendFile(const APath, AContent: string): Int32;
+begin
+  Result := _Plat_AppendFile(APath, AContent);
+end;
+
+function TRtlPlatformPosix.FileAge(const APath: string): Int64;
+begin
+  Result := _Plat_FileAge(APath);
+end;
+
+function TRtlPlatformPosix.DirectoryExists(const APath: string): Boolean;
+begin
+  Result := _Plat_DirectoryExists(APath);
+end;
+
+function TRtlPlatformPosix.PathKind(const APath: string; AFollowLinks: Boolean): Int32;
+begin
+  Result := _Plat_PathKind(APath, AFollowLinks);
+end;
+
+function TRtlPlatformPosix.ForceDirectories(const APath: string): Boolean;
+begin
+  Result := _Plat_ForceDirectories(APath);
+end;
+
+function TRtlPlatformPosix.RemoveDir(const APath: string): Boolean;
+begin
+  Result := _Plat_RemoveDir(APath);
+end;
+
+function TRtlPlatformPosix.GetCurrentDir: string;
+begin
+  Result := _Plat_GetCurrentDir();
+end;
+
+function TRtlPlatformPosix.SetCurrentDir(const APath: string): Boolean;
+begin
+  Result := _Plat_SetCurrentDir(APath);
+end;
+
+function TRtlPlatformPosix.ListDir(const APath: string): string;
+begin
+  Result := _Plat_ListDir(APath);
+end;
+
+function TRtlPlatformPosix.GetTempDir: string;
+begin
+  Result := _Plat_GetTempDir();
+end;
+
+function TRtlPlatformPosix.GetTempFileName(const ADir, APrefix: string): string;
+begin
+  Result := _Plat_GetTempFileName(ADir, APrefix);
+end;
+
+function TRtlPlatformPosix.GetProcessID: Int32;
+begin
+  Result := _Plat_GetProcessID();
+end;
+
+function TRtlPlatformPosix.ReadLink(const APath: string): string;
+begin
+  Result := _Plat_ReadLink(APath);
+end;
+
+function TRtlPlatformPosix.MakeExecutable(const APath: string): Boolean;
+begin
+  Result := _Plat_MakeExecutable(APath);
+end;
+
+function TRtlPlatformPosix.RandomBytes(ABuf: Pointer; ACount: Int): Boolean;
+begin
+  Result := _Plat_RandomBytes(ABuf, ACount);
+end;
+
+function TRtlPlatformPosix.GetEnvVar(const AName: string): string;
+begin
+  Result := _Plat_GetEnvVar(AName);
+end;
+
+procedure TRtlPlatformPosix.Sleep(AMilliseconds: Int32);
+begin
+  _Plat_Sleep(AMilliseconds);
+end;
+
+procedure TRtlPlatformPosix.Halt(AExitCode: Int32);
+begin
+  _Plat_Halt(AExitCode);
+end;
+
+function TRtlPlatformPosix.Exec(const ACmd: string): Int32;
+begin
+  Result := _Plat_Exec(ACmd);
+end;
+
+function TRtlPlatformPosix.ParamCount: Int32;
+begin
+  Result := _Plat_ParamCount();
+end;
+
+function TRtlPlatformPosix.ParamStr(AIndex: Int32): string;
+begin
+  Result := _Plat_ParamStr(AIndex);
+end;
+
+procedure TRtlPlatformPosix.SysWriteStr(Fd: Int32; S: Pointer);
+begin
+  _Plat_SysWriteStr(Fd, S);
+end;
+
+procedure TRtlPlatformPosix.SysWriteInt(Fd: Int32; N: Int32);
+begin
+  _Plat_SysWriteInt(Fd, N);
+end;
+
+procedure TRtlPlatformPosix.SysWriteInt64(Fd: Int32; N: Int64);
+begin
+  _Plat_SysWriteInt64(Fd, N);
+end;
+
+procedure TRtlPlatformPosix.SysWriteUInt64(Fd: Int32; N: UInt64);
+begin
+  _Plat_SysWriteUInt64(Fd, N);
+end;
+
+procedure TRtlPlatformPosix.SysWriteDouble(Fd: Int32; V: Float64);
+begin
+  _Plat_SysWriteDouble(Fd, V);
+end;
+
+procedure TRtlPlatformPosix.SysWriteSingle(Fd: Int32; V: Float32);
+begin
+  _Plat_SysWriteSingle(Fd, V);
+end;
+
+procedure TRtlPlatformPosix.SysWriteBool(Fd: Int32; B: Boolean);
+begin
+  _Plat_SysWriteBool(Fd, B);
+end;
+
+procedure TRtlPlatformPosix.SysWriteNewline(Fd: Int32);
+begin
+  _Plat_SysWriteNewline(Fd);
+end;
+
+function TRtlPlatformPosix.FdOpenRead(Path: Pointer): Int32;
+begin
+  Result := _Plat_FdOpenRead(Path);
+end;
+
+function TRtlPlatformPosix.FdOpenWrite(Path: Pointer): Int32;
+begin
+  Result := _Plat_FdOpenWrite(Path);
+end;
+
+function TRtlPlatformPosix.FdOpenAppend(Path: Pointer): Int32;
+begin
+  Result := _Plat_FdOpenAppend(Path);
+end;
+
+function TRtlPlatformPosix.FdRead(Fd: Int32; Buf: Pointer; Count: Int): Int;
+begin
+  Result := _Plat_FdRead(Fd, Buf, Count);
+end;
+
+function TRtlPlatformPosix.FdWrite(Fd: Int32; Buf: Pointer; Count: Int): Int;
+begin
+  Result := _Plat_FdWrite(Fd, Buf, Count);
+end;
+
+function TRtlPlatformPosix.FdSeek(Fd: Int32; Offset: Int64; Origin: Int32): Int64;
+begin
+  Result := _Plat_FdSeek(Fd, Offset, Origin);
+end;
+
+function TRtlPlatformPosix.FdSize(Fd: Int32): Int64;
+begin
+  Result := _Plat_FdSize(Fd);
+end;
+
+procedure TRtlPlatformPosix.FdClose(Fd: Int32);
+begin
+  _Plat_FdClose(Fd);
+end;
+
+function TRtlPlatformPosix.FsClose(Fd: Int32): Int32;
+begin
+  Result := _Plat_FsClose(Fd);
+end;
+
+function TRtlPlatformPosix.FsUnlink(const APath: string): Int32;
+begin
+  Result := _Plat_FsUnlink(APath);
+end;
+
+function TRtlPlatformPosix.FsRmdir(const APath: string): Int32;
+begin
+  Result := _Plat_FsRmdir(APath);
+end;
+
+function TRtlPlatformPosix.FsMkdir(const APath: string; AMode: Int32): Int32;
+begin
+  Result := _Plat_FsMkdir(APath, AMode);
+end;
+
+function TRtlPlatformPosix.FsRename(const AOldPath, ANewPath: string): Int32;
+begin
+  Result := _Plat_FsRename(AOldPath, ANewPath);
+end;
+
+function TRtlPlatformPosix.FsChmod(const APath: string; AMode: Int32): Int32;
+begin
+  Result := _Plat_FsChmod(APath, AMode);
+end;
+
+function TRtlPlatformPosix.FsSymlink(const ATarget, ALinkPath: string): Int32;
+begin
+  Result := _Plat_FsSymlink(ATarget, ALinkPath);
+end;
+
+function TRtlPlatformPosix.FsReadlink(const APath: string; ABuf: Pointer; ASize: Int64): Int64;
+begin
+  Result := _Plat_FsReadlink(APath, ABuf, ASize);
+end;
+
+function TRtlPlatformPosix.FsAccess(const APath: string; AMode: Int32): Int32;
+begin
+  Result := _Plat_FsAccess(APath, AMode);
+end;
+
+function TRtlPlatformPosix.FsSetModified(const APath: string; ASec, ANSec: Int64): Int32;
+begin
+  Result := _Plat_FsSetModified(APath, ASec, ANSec);
+end;
+
+function TRtlPlatformPosix.FsIsHidden(const APath: string): Boolean;
+begin
+  Result := _Plat_FsIsHidden(APath);
+end;
+
+function TRtlPlatformPosix.FsMoveToTrash(const APath: string): Int32;
+begin
+  Result := _Plat_FsMoveToTrash(APath);
+end;
+
+function TRtlPlatformPosix.IsTerminal(AFd: Int32): Boolean;
+begin
+  Result := _Plat_IsTerminal(AFd);
+end;
+
+function TRtlPlatformPosix.TimeNow: Int64;
+begin
+  Result := _Plat_TimeNow();
+end;
+
+function TRtlPlatformPosix.TimeLocalOffsetSecs: Int32;
+begin
+  Result := _Plat_TimeLocalOffsetSecs();
+end;
+
+procedure TRtlPlatformPosix.TimeSplit(Nanos: Int64; out Year, Month, Day, Hour, Min, Sec, NSec: Int32);
+begin
+  _Plat_TimeSplit(Nanos, Year, Month, Day, Hour, Min, Sec, NSec);
+end;
+
+function TRtlPlatformPosix.TimeJoin(Year, Month, Day, Hour, Min, Sec, NSec: Int32): Int64;
+begin
+  Result := _Plat_TimeJoin(Year, Month, Day, Hour, Min, Sec, NSec);
+end;
+
+function TRtlPlatformPosix.TimeIsLeapYear(Year: Int32): Int32;
+begin
+  Result := _Plat_TimeIsLeapYear(Year);
+end;
+
+function TRtlPlatformPosix.TimeDaysInMonth(Year, Month: Int32): Int32;
+begin
+  Result := _Plat_TimeDaysInMonth(Year, Month);
+end;
+
+function TRtlPlatformPosix.ProcessCreate: Pointer;
+begin
+  Result := _Plat_ProcessCreate();
+end;
+
+procedure TRtlPlatformPosix.ProcessSetExe(Proc: Pointer; ExeStr: Pointer);
+begin
+  _Plat_ProcessSetExe(Proc, ExeStr);
+end;
+
+procedure TRtlPlatformPosix.ProcessAddArg(Proc: Pointer; ArgStr: Pointer);
+begin
+  _Plat_ProcessAddArg(Proc, ArgStr);
+end;
+
+procedure TRtlPlatformPosix.ProcessExecute(Proc: Pointer);
+begin
+  _Plat_ProcessExecute(Proc);
+end;
+
+function TRtlPlatformPosix.ProcessRunning(Proc: Pointer): Int32;
+begin
+  Result := _Plat_ProcessRunning(Proc);
+end;
+
+function TRtlPlatformPosix.ProcessReadOutput(Proc: Pointer): Pointer;
+begin
+  Result := _Plat_ProcessReadOutput(Proc);
+end;
+
+procedure TRtlPlatformPosix.ProcessWaitOnExit(Proc: Pointer);
+begin
+  _Plat_ProcessWaitOnExit(Proc);
+end;
+
+function TRtlPlatformPosix.ProcessExitCode(Proc: Pointer): Int32;
+begin
+  Result := _Plat_ProcessExitCode(Proc);
+end;
+
+procedure TRtlPlatformPosix.ProcessFree(Proc: Pointer);
+begin
+  _Plat_ProcessFree(Proc);
+end;
+
+function TRtlPlatformPosix.ProcSpawn(const AExe, AArgs, AEnv, ACwd: string; AUseEnv: Int32; AFds, AChild: Pointer): Int32;
+begin
+  Result := _Plat_ProcSpawn(AExe, AArgs, AEnv, ACwd, AUseEnv, AFds, AChild);
+end;
+
+function TRtlPlatformPosix.ProcWait(AChild: Int64; ABlock: Int32; AExitCode: Pointer): Int32;
+begin
+  Result := _Plat_ProcWait(AChild, ABlock, AExitCode);
+end;
+
+function TRtlPlatformPosix.ProcSignal(AChild: Int64; AForce: Int32): Int32;
+begin
+  Result := _Plat_ProcSignal(AChild, AForce);
+end;
+
+function TRtlPlatformPosix.ProcPid(AChild: Int64): Int32;
+begin
+  Result := _Plat_ProcPid(AChild);
+end;
+
+procedure TRtlPlatformPosix.ProcRelease(AChild: Int64);
+begin
+  _Plat_ProcRelease(AChild);
+end;
+
+function TRtlPlatformPosix.ProcPollRead(AFds: Pointer; ACount, ATimeoutMs: Int32; AReady: Pointer): Int32;
+begin
+  Result := _Plat_ProcPollRead(AFds, ACount, ATimeoutMs, AReady);
+end;
+
 procedure _SetArgs(Argc: Int32; Argv: Pointer);
 begin
   GArgC := Argc;
@@ -1921,8 +2382,6 @@ begin
     does not.  Idempotent.  This shared POSIX unit references no concrete layout
     class, so it stays OS-agnostic. }
   _BlaisePlatformInit();
-  if GRtlPlatform = nil then
-    GRtlPlatform := TRtlPlatformPosix.Create();
 end;
 
 function _EnvVector: Pointer;
@@ -1978,9 +2437,5 @@ begin
   if Len > 0 then
     WriteAllToFd(Fd, P, Len);
 end;
-
-initialization
-  if GRtlPlatform = nil then
-    GRtlPlatform := TRtlPlatformPosix.Create();
 
 end.

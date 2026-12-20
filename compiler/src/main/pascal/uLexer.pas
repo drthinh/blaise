@@ -4,6 +4,7 @@
   SPDX-License-Identifier: Apache-2.0 WITH Swift-exception
   Licensed under the Apache License v2.0 with Runtime Library Exception.
   See LICENSE file in the project root for full license terms.
+  Modified 2026: Strip optional UTF-8 BOM at source start in TLexer.Create.
 }
 
 unit uLexer;
@@ -154,6 +155,10 @@ type
       into the unit's source hash so editing an asset invalidates the
       cached .o exactly as editing the source does. }
     FEmbedded:     TStringList;
+    FResFiles:     TStringList;
+    FFrmFiles:     TStringList;
+    FIconFile:     string;
+    FAppType:      string;
     FDiscoverEmbedsOnly: Boolean;
     function MapKeyword(const AUpper: string): TTokenKind;
     function CodepointToUtf8(ACodepoint: Int32): string;
@@ -169,6 +174,8 @@ type
                          ALine, ACol: Int);
     procedure ExpandEmbed(const AText: string; ALine, ACol: Int);
     procedure ExpandEmbedStr(const AText: string; ALine, ACol: Int);
+    procedure RecordResourceDirective(const AText: string);
+    procedure RecordAppTypeDirective(const AText: string);
     function IsDefined(const ASym: string): Boolean;
     procedure DefineSymbol(const ASym: string);
     procedure UndefSymbol(const ASym: string);
@@ -184,6 +191,10 @@ type
     { Absolute paths of files pulled in by EMBED/EMBEDSTR while lexing.
       Read after a full lex to extend the unit-cache staleness key. }
     property EmbeddedFiles: TStringList read FEmbedded;
+    property ResourceFiles: TStringList read FResFiles;
+    property FormFiles:     TStringList read FFrmFiles;
+    property IconFile:      string read FIconFile;
+    property AppType:       string read FAppType;
     { Discovery mode, for the unit-cache staleness key: EMBED and EMBEDSTR
       record the resolved file in EmbeddedFiles and produce no tokens,
       without reading the file (the key reads it once, itself).  Expanding
@@ -215,21 +226,32 @@ function TokenKindName(AKind: TTokenKind): string;
 implementation
 
 constructor TLexer.Create(const ASource: string; const AFilename: string = '');
+var
+  CleanSrc: string;
 begin
   inherited Create();
+  if (Length(ASource) >= 3) and (StrAt(ASource, 0) = $EF) and
+     (StrAt(ASource, 1) = $BB) and (StrAt(ASource, 2) = $BF) then
+    CleanSrc := Copy(ASource, 3, Length(ASource) - 3)
+  else
+    CleanSrc := ASource;
   FTok := TFpgPascalTokeniser.Create();
-  FTok.SetSource(ASource);
+  FTok.SetSource(CleanSrc);
   FFilename := AFilename;
   FDefines := TStringList.Create();
   FDefines.CaseSensitive := False;   { conditional symbols are case-insensitive }
   FPending := TObjectList.Create(True);   { owns the queued tokens }
   FPendingIdx := 0;
   FEmbedded := TStringList.Create();
+  FResFiles := TStringList.Create();
+  FFrmFiles := TStringList.Create();
   Self.SeedPredefines();
 end;
 
 destructor TLexer.Destroy;
 begin
+  FFrmFiles.Free();
+  FResFiles.Free();
   FEmbedded.Free();
   FPending.Free();
   FDefines.Free();
@@ -850,6 +872,59 @@ begin
   Self.QueueToken(tkStringLit, Data, ALine, ACol);
 end;
 
+procedure TLexer.RecordResourceDirective(const AText: string);
+var
+  Arg, Resolved, Ext, BaseStem: string;
+  Last, I: Int;
+  Dup: Boolean;
+begin
+  Arg := Trim(DirectiveRawArg(AText));
+  if Arg = '' then Exit;
+  Last := Length(Arg) - 1;
+  if (Length(Arg) >= 2) and (OrdAt(Arg, 0) = Ord('"')) and (OrdAt(Arg, Last) = Ord('"')) then
+    Arg := Trim(Copy(Arg, 1, Length(Arg) - 2));
+  if Arg = '' then Exit;
+  if (OrdAt(Arg, 0) = Ord('*')) and (FFilename <> '') then
+  begin
+    BaseStem := ChangeFileExt(ExtractFileName(FFilename), '');
+    Arg := BaseStem + Copy(Arg, 1, Length(Arg) - 1);
+  end;
+  Resolved := Self.ResolveEmbedPath(Arg);
+  if Resolved <> '' then
+    Resolved := ExpandFileName(Resolved);
+  Ext := LowerCase(ExtractFileExt(Resolved));
+  if Ext = '.frm' then
+  begin
+    Dup := False;
+    for I := 0 to FFrmFiles.Count - 1 do
+      if SameText(FFrmFiles.Strings[I], Resolved) then begin Dup := True; Break; end;
+    if not Dup then
+      FFrmFiles.Add(Resolved);
+  end
+  else if Ext = '.ico' then
+  begin
+    if FIconFile = '' then
+      FIconFile := Resolved;
+  end
+  else if (Ext = '.rc') or (Ext = '.res') then
+  begin
+    Dup := False;
+    for I := 0 to FResFiles.Count - 1 do
+      if SameText(FResFiles.Strings[I], Resolved) then begin Dup := True; Break; end;
+    if not Dup then
+      FResFiles.Add(Resolved);
+  end;
+end;
+
+procedure TLexer.RecordAppTypeDirective(const AText: string);
+var
+  V: string;
+begin
+  V := DirectiveArg(AText);
+  if (V = 'GUI') or (V = 'CONSOLE') then
+    FAppType := V;
+end;
+
 // Directives that open and close a conditional block.  A skipped branch counts
 // every form, including the $IF and $IFOPT that Blaise does not evaluate, so
 // that code for another compiler nested in it (a $IF ... $ENDIF inside an
@@ -1057,6 +1132,10 @@ begin
           branch was taken (we only get here from inside an active branch), so
           skip the else body to the matching ENDIF. }
         SkipToEndif()
+      else if dname = 'R' then
+        Self.RecordResourceDirective(text)
+      else if dname = 'APPTYPE' then
+        Self.RecordAppTypeDirective(text)
       else
         Self.RejectUnsupportedDirective(dname, raw.Line, raw.Column);
       { ENDIF and all other directives (e.g. H+, mode ...): silently

@@ -50,6 +50,7 @@ type
   TElfWriterSection = class
   public
     Kind:      TContainerSectionKind;
+    Name:      string;         { explicit ELF section name; '' = SectionName(Kind) }
     Bytes:     array of Byte;  { backing store; capacity = Length(Bytes) }
     Count:     Int;        { logical byte length (<= Length(Bytes)) }
     Size:      Int;        { for BSS: logical size; for others: Count }
@@ -70,6 +71,7 @@ type
   public
     Name:      string;
     Section:   TContainerSectionKind;
+    SectionId: Int;            { >= 0 for explicit section id; -1 = Ord(Section) }
     Value:     Int;
     Size:      Int;
     Bind:      TContainerSymBind;
@@ -82,15 +84,24 @@ type
     do not mix with manual Free in that case). }
   TElfObjectWriter = class(TObject, IContainerWriter)
   private
-    FSections: array of TElfWriterSection;
-    FSymbols:  TList<TElfWriterSym>;
-    FSymMap:   TDictionary<string, Int>;
+    FSections:    array of TElfWriterSection;
+    FSubSections: TList<TElfWriterSection>;
+    FSubSecMap:   TDictionary<string, Int>;
+    FSymbols:     TList<TElfWriterSym>;
+    FSymMap:      TDictionary<string, Int>;
 
     function GetSection(AKind: TContainerSectionKind): TElfWriterSection;
+    function GetSectionById(ASecId: Int): TElfWriterSection;
     function SectionName(AKind: TContainerSectionKind): string;
   public
     constructor Create;
     destructor Destroy; override;
+
+    { Return the section id for a named subsection (e.g. '.text.foo'),
+      creating it on first use; returns Ord(AKind) when AName matches the
+      base section name. }
+    function EnsureNamedSection(AKind: TContainerSectionKind;
+      const AName: string): Int;
 
     { Switch to a section (creates on first use). }
     procedure SelectSection(AKind: TContainerSectionKind);
@@ -98,29 +109,42 @@ type
     { Append raw bytes to a section.  Returns the offset at which the
       bytes were placed. }
     function Append(AKind: TContainerSectionKind; const ABytes: string): Int;
+    function AppendById(ASecId: Int; const ABytes: string): Int;
     { Append a single byte. }
     procedure AppendByte(AKind: TContainerSectionKind; AVal: Int);
+    procedure AppendByteById(ASecId: Int; AVal: Int);
     { Append a 16-bit little-endian value. }
     procedure AppendWord(AKind: TContainerSectionKind; AVal: Int);
+    procedure AppendWordById(ASecId: Int; AVal: Int);
     { Append a 32-bit little-endian value. }
     procedure AppendDWord(AKind: TContainerSectionKind; AVal: Int);
+    procedure AppendDWordById(ASecId: Int; AVal: Int);
     { Append a 64-bit little-endian value. }
     procedure AppendQWord(AKind: TContainerSectionKind; AVal: Int64);
+    procedure AppendQWordById(ASecId: Int; AVal: Int64);
     { Append N zero bytes. }
     procedure AppendZeros(AKind: TContainerSectionKind; ACount: Int);
+    procedure AppendZerosById(ASecId: Int; ACount: Int);
     { Pad the section to the next multiple of AAlign. }
     procedure AlignSection(AKind: TContainerSectionKind; AAlign: Int);
+    procedure AlignSectionById(ASecId: Int; AAlign: Int);
     { Reserve ASize bytes in a BSS/TBSS section (no data emitted). }
     procedure ReserveBss(AKind: TContainerSectionKind; ASize: Int);
+    procedure ReserveBssById(ASecId: Int; ASize: Int);
 
     { Current write offset in a section. }
     function CurrentOffset(AKind: TContainerSectionKind): Int;
+    function CurrentOffsetById(ASecId: Int): Int;
 
     { Patch a 32-bit value at an existing offset in a section. }
     procedure Patch32(AKind: TContainerSectionKind; AOffset: Int; AVal: Int);
+    procedure Patch32ById(ASecId: Int; AOffset: Int; AVal: Int);
 
     { Define a symbol.  Returns the symbol index. }
     function DefineSymbol(const AName: string; ASection: TContainerSectionKind;
+      AValue: Int; ASize: Int;
+      ABind: TContainerSymBind; ASType: TContainerSymType): Int;
+    function DefineSymbolById(const AName: string; ASectionId: Int;
       AValue: Int; ASize: Int;
       ABind: TContainerSymBind; ASType: TContainerSymType): Int;
     { Reference an external (undefined) symbol.  Returns the symbol index.
@@ -131,6 +155,8 @@ type
 
     { Add a relocation to a section. }
     procedure AddReloc(ASection: TContainerSectionKind; AOffset: Int;
+      ASymIndex: Int; ARType: TContainerRelocKind; AAddend: Int64);
+    procedure AddRelocById(ASectionId: Int; AOffset: Int;
       ASymIndex: Int; ARType: TContainerRelocKind; AAddend: Int64);
 
     { Serialise the complete ELF object to a byte string. }
@@ -203,6 +229,7 @@ constructor TElfWriterSection.Create(AKind: TContainerSectionKind);
 begin
   inherited Create();
   Kind  := AKind;
+  Name  := '';
   SetLength(Bytes, 0);
   Count := 0;
   Size  := 0;
@@ -355,8 +382,10 @@ begin
   SetLength(FSections, Ord(High(TContainerSectionKind)) + 1);
   for I := 0 to Ord(High(TContainerSectionKind)) do
     FSections[I] := nil;
-  FSymbols  := TList<TElfWriterSym>.Create();
-  FSymMap   := TDictionary<string, Int>.Create();
+  FSubSections := TList<TElfWriterSection>.Create();
+  FSubSecMap   := TDictionary<string, Int>.Create();
+  FSymbols     := TList<TElfWriterSym>.Create();
+  FSymMap      := TDictionary<string, Int>.Create();
 end;
 
 destructor TElfObjectWriter.Destroy;
@@ -369,6 +398,8 @@ begin
       FSections[I].Free();
   end;
   SetLength(FSections, 0);
+  FSubSections.Free();
+  FSubSecMap.Free();
   if FSymbols <> nil then
   begin
     for I := 0 to FSymbols.Count - 1 do
@@ -412,78 +443,149 @@ begin
   Result := FSections[Idx];
 end;
 
+function TElfObjectWriter.GetSectionById(ASecId: Int): TElfWriterSection;
+var
+  BaseCount: Int;
+begin
+  BaseCount := Length(FSections);
+  if ASecId < BaseCount then
+    Result := GetSection(TContainerSectionKind(ASecId))
+  else
+    Result := FSubSections.Get(ASecId - BaseCount);
+end;
+
+function TElfObjectWriter.EnsureNamedSection(AKind: TContainerSectionKind;
+  const AName: string): Int;
+var
+  Idx: Int;
+  Sec: TElfWriterSection;
+begin
+  if (AName = '') or (AName = SectionName(AKind)) then
+  begin
+    GetSection(AKind);
+    Result := Ord(AKind);
+    Exit;
+  end;
+  if FSubSecMap.TryGetValue(AName, Idx) then
+  begin
+    Result := Idx;
+    Exit;
+  end;
+  Sec := TElfWriterSection.Create(AKind);
+  Sec.Name := AName;
+  Idx := Length(FSections) + FSubSections.Count;
+  FSubSections.Add(Sec);
+  FSubSecMap.Add(AName, Idx);
+  Result := Idx;
+end;
+
 procedure TElfObjectWriter.SelectSection(AKind: TContainerSectionKind);
 begin
   GetSection(AKind);
 end;
 
-function TElfObjectWriter.Append(AKind: TContainerSectionKind; const ABytes: string): Int;
+function TElfObjectWriter.AppendById(ASecId: Int; const ABytes: string): Int;
 var
   Sec: TElfWriterSection;
   I: Int;
 begin
-  Sec := GetSection(AKind);
+  Sec := GetSectionById(ASecId);
   Result := Sec.Count;
   for I := 0 to Length(ABytes) - 1 do
     Sec.PushByte(Ord(ABytes[I]));
 end;
 
-procedure TElfObjectWriter.AppendByte(AKind: TContainerSectionKind; AVal: Int);
+function TElfObjectWriter.Append(AKind: TContainerSectionKind; const ABytes: string): Int;
 begin
-  GetSection(AKind).PushByte(AVal);
+  Result := AppendById(Ord(AKind), ABytes);
 end;
 
-procedure TElfObjectWriter.AppendWord(AKind: TContainerSectionKind; AVal: Int);
+procedure TElfObjectWriter.AppendByteById(ASecId: Int; AVal: Int);
+begin
+  GetSectionById(ASecId).PushByte(AVal);
+end;
+
+procedure TElfObjectWriter.AppendByte(AKind: TContainerSectionKind; AVal: Int);
+begin
+  AppendByteById(Ord(AKind), AVal);
+end;
+
+procedure TElfObjectWriter.AppendWordById(ASecId: Int; AVal: Int);
 var
   Sec: TElfWriterSection;
 begin
   CheckFieldFits(AVal, 16);
-  Sec := GetSection(AKind);
+  Sec := GetSectionById(ASecId);
   Sec.PushByte(AVal and $FF);
   Sec.PushByte((AVal shr 8) and $FF);
 end;
 
-procedure TElfObjectWriter.AppendDWord(AKind: TContainerSectionKind; AVal: Int);
+procedure TElfObjectWriter.AppendWord(AKind: TContainerSectionKind; AVal: Int);
+begin
+  AppendWordById(Ord(AKind), AVal);
+end;
+
+procedure TElfObjectWriter.AppendDWordById(ASecId: Int; AVal: Int);
 var
   Sec: TElfWriterSection;
 begin
   CheckFieldFits(AVal, 32);
-  Sec := GetSection(AKind);
+  Sec := GetSectionById(ASecId);
   Sec.PushByte(AVal and $FF);
   Sec.PushByte((AVal shr 8) and $FF);
   Sec.PushByte((AVal shr 16) and $FF);
   Sec.PushByte((AVal shr 24) and $FF);
 end;
 
-procedure TElfObjectWriter.AppendQWord(AKind: TContainerSectionKind; AVal: Int64);
+procedure TElfObjectWriter.AppendDWord(AKind: TContainerSectionKind; AVal: Int);
+begin
+  AppendDWordById(Ord(AKind), AVal);
+end;
+
+procedure TElfObjectWriter.AppendQWordById(ASecId: Int; AVal: Int64);
 var
   Sec: TElfWriterSection;
   I: Int;
 begin
-  Sec := GetSection(AKind);
+  Sec := GetSectionById(ASecId);
   for I := 0 to 7 do
     Sec.PushByte(Int32((AVal shr (I * 8)) and $FF));
 end;
 
-procedure TElfObjectWriter.AppendZeros(AKind: TContainerSectionKind; ACount: Int);
+procedure TElfObjectWriter.AppendQWord(AKind: TContainerSectionKind; AVal: Int64);
+begin
+  AppendQWordById(Ord(AKind), AVal);
+end;
+
+procedure TElfObjectWriter.AppendZerosById(ASecId: Int; ACount: Int);
 var
   Sec: TElfWriterSection;
   I: Int;
 begin
-  Sec := GetSection(AKind);
+  Sec := GetSectionById(ASecId);
+  if (Sec.Kind = cskBss) or (Sec.Kind = cskTbss) then
+  begin
+    Sec.Size := Sec.Size + ACount;
+    Exit;
+  end;
   for I := 1 to ACount do
     Sec.PushByte(0);
 end;
 
-procedure TElfObjectWriter.AlignSection(AKind: TContainerSectionKind; AAlign: Int);
+procedure TElfObjectWriter.AppendZeros(AKind: TContainerSectionKind; ACount: Int);
+begin
+  AppendZerosById(Ord(AKind), ACount);
+end;
+
+procedure TElfObjectWriter.AlignSectionById(ASecId: Int; AAlign: Int);
 var
   Sec: TElfWriterSection;
   Pad, I: Int;
 begin
-  Sec := GetSection(AKind);
+  Sec := GetSectionById(ASecId);
   if AAlign > Sec.Align then
     Sec.Align := AAlign;
-  if (AKind = cskBss) or (AKind = cskTbss) then
+  if (Sec.Kind = cskBss) or (Sec.Kind = cskTbss) then
   begin
     Sec.Size := ElfAlignUp(Sec.Size, AAlign);
   end
@@ -495,61 +597,91 @@ begin
   end;
 end;
 
-procedure TElfObjectWriter.ReserveBss(AKind: TContainerSectionKind; ASize: Int);
+procedure TElfObjectWriter.AlignSection(AKind: TContainerSectionKind; AAlign: Int);
+begin
+  AlignSectionById(Ord(AKind), AAlign);
+end;
+
+procedure TElfObjectWriter.ReserveBssById(ASecId: Int; ASize: Int);
 var
   Sec: TElfWriterSection;
 begin
-  Sec := GetSection(AKind);
+  Sec := GetSectionById(ASecId);
   Sec.Size := Sec.Size + ASize;
 end;
 
-function TElfObjectWriter.CurrentOffset(AKind: TContainerSectionKind): Int;
+procedure TElfObjectWriter.ReserveBss(AKind: TContainerSectionKind; ASize: Int);
+begin
+  ReserveBssById(Ord(AKind), ASize);
+end;
+
+function TElfObjectWriter.CurrentOffsetById(ASecId: Int): Int;
 var
   Sec: TElfWriterSection;
 begin
-  Sec := GetSection(AKind);
-  if (AKind = cskBss) or (AKind = cskTbss) then
+  Sec := GetSectionById(ASecId);
+  if (Sec.Kind = cskBss) or (Sec.Kind = cskTbss) then
     Result := Sec.Size
   else
     Result := Sec.Count;
 end;
 
-procedure TElfObjectWriter.Patch32(AKind: TContainerSectionKind; AOffset: Int;
-  AVal: Int);
+function TElfObjectWriter.CurrentOffset(AKind: TContainerSectionKind): Int;
+begin
+  Result := CurrentOffsetById(Ord(AKind));
+end;
+
+procedure TElfObjectWriter.Patch32ById(ASecId: Int; AOffset: Int; AVal: Int);
 var
   Sec: TElfWriterSection;
 begin
   CheckFieldFits(AVal, 32);
-  Sec := GetSection(AKind);
+  Sec := GetSectionById(ASecId);
   Sec.Bytes[AOffset]     := AVal and $FF;
   Sec.Bytes[AOffset + 1] := (AVal shr 8) and $FF;
   Sec.Bytes[AOffset + 2] := (AVal shr 16) and $FF;
   Sec.Bytes[AOffset + 3] := (AVal shr 24) and $FF;
 end;
 
-function TElfObjectWriter.DefineSymbol(const AName: string;
-  ASection: TContainerSectionKind; AValue: Int; ASize: Int;
+procedure TElfObjectWriter.Patch32(AKind: TContainerSectionKind; AOffset: Int;
+  AVal: Int);
+begin
+  Patch32ById(Ord(AKind), AOffset, AVal);
+end;
+
+function TElfObjectWriter.DefineSymbolById(const AName: string;
+  ASectionId: Int; AValue: Int; ASize: Int;
   ABind: TContainerSymBind; ASType: TContainerSymType): Int;
 var
   Sym: TElfWriterSym;
   Existing: Int;
+  Sec: TElfWriterSection;
 begin
   if FSymMap.TryGetValue(AName, Existing) then
   begin
     Result := Existing;
     Exit;
   end;
+  Sec := GetSectionById(ASectionId);
   Sym := TElfWriterSym.Create();
-  Sym.Name     := AName;
-  Sym.Section  := ASection;
-  Sym.Value    := AValue;
-  Sym.Size     := ASize;
-  Sym.Bind     := ABind;
-  Sym.SType    := ASType;
-  Sym.IsExtern := False;
+  Sym.Name      := AName;
+  Sym.Section   := Sec.Kind;
+  Sym.SectionId := ASectionId;
+  Sym.Value     := AValue;
+  Sym.Size      := ASize;
+  Sym.Bind      := ABind;
+  Sym.SType     := ASType;
+  Sym.IsExtern  := False;
   Result := FSymbols.Count;
   FSymbols.Add(Sym);
   FSymMap.Add(AName, Result);
+end;
+
+function TElfObjectWriter.DefineSymbol(const AName: string;
+  ASection: TContainerSectionKind; AValue: Int; ASize: Int;
+  ABind: TContainerSymBind; ASType: TContainerSymType): Int;
+begin
+  Result := DefineSymbolById(AName, Ord(ASection), AValue, ASize, ABind, ASType);
 end;
 
 function TElfObjectWriter.ExternSymbol(const AName: string): Int;
@@ -563,13 +695,14 @@ begin
     Exit;
   end;
   Sym := TElfWriterSym.Create();
-  Sym.Name     := AName;
-  Sym.Section  := cskText;
-  Sym.Value    := 0;
-  Sym.Size     := 0;
-  Sym.Bind     := csbGlobal;
-  Sym.SType    := cstNone;
-  Sym.IsExtern := True;
+  Sym.Name      := AName;
+  Sym.Section   := cskText;
+  Sym.SectionId := -1;
+  Sym.Value     := 0;
+  Sym.Size      := 0;
+  Sym.Bind      := csbGlobal;
+  Sym.SType     := cstNone;
+  Sym.IsExtern  := True;
   Result := FSymbols.Count;
   FSymbols.Add(Sym);
   FSymMap.Add(AName, Result);
@@ -585,13 +718,13 @@ begin
     Result := -1;
 end;
 
-procedure TElfObjectWriter.AddReloc(ASection: TContainerSectionKind; AOffset: Int;
+procedure TElfObjectWriter.AddRelocById(ASectionId: Int; AOffset: Int;
   ASymIndex: Int; ARType: TContainerRelocKind; AAddend: Int64);
 var
   Sec: TElfWriterSection;
   R: TContainerReloc;
 begin
-  Sec := GetSection(ASection);
+  Sec := GetSectionById(ASectionId);
   R.Offset   := AOffset;
   R.SymIndex := ASymIndex;
   R.RType    := ARType;
@@ -600,6 +733,12 @@ begin
     SetLength(Sec.Relocs, Sec.RelocCount * 2 + 8);
   Sec.Relocs[Sec.RelocCount] := R;
   Sec.RelocCount := Sec.RelocCount + 1;
+end;
+
+procedure TElfObjectWriter.AddReloc(ASection: TContainerSectionKind; AOffset: Int;
+  ASymIndex: Int; ARType: TContainerRelocKind; AAddend: Int64);
+begin
+  AddRelocById(Ord(ASection), AOffset, ASymIndex, ARType, AAddend);
 end;
 
 { ---- Finish: serialise to ELF bytes ---------------------------------- }
@@ -711,6 +850,22 @@ begin
   ATab.PushByte(0);
 end;
 
+procedure ElfEmitShdrBB(ABuf: TByteBuf; ANameIdx: Int; AType: Int;
+  AFlags: Int64; AAddr: Int64; AOffset: Int64; ASize: Int64;
+  ALink: Int; AInfo: Int; AAddrAlign: Int64; AEntSize: Int64);
+begin
+  ABuf.PushU32(ANameIdx);
+  ABuf.PushU32(AType);
+  ABuf.PushU64(AFlags);
+  ABuf.PushU64(AAddr);
+  ABuf.PushU64(AOffset);
+  ABuf.PushU64(ASize);
+  ABuf.PushU32(ALink);
+  ABuf.PushU32(AInfo);
+  ABuf.PushU64(AAddrAlign);
+  ABuf.PushU64(AEntSize);
+end;
+
 procedure ElfEmitSymBB(ABuf: TByteBuf; ANameIdx: Int; AInfo: Int;
   AOther: Int; AShndx: Int; AValue: Int64; ASize: Int64);
 begin
@@ -745,20 +900,18 @@ const
 
 var
   Buf: string;
-  { Section ordering: NULL, .text, .data, .rodata, .bss, .tdata, .tbss, .opdf,
-    .init_array, then .rela.text, .rela.data, .rela.rodata,
-    then .symtab, .strtab, .shstrtab.
-    We track which sections exist and their SHT indices. }
   SecOrder: array[0..MaxSecOrder] of TContainerSectionKind;
-  SecPresent: array[0..MaxSecOrder] of Boolean;
-  SecShtIdx: array[0..MaxSecOrder] of Int;
+  EmitIds: TList<Int>;
+  SecIdToShtIdx: array of Int;
+  RelaShtIdx: array of Int;
+  RelaSecs: TList<Int>;
   NumDataSecs: Int;
-  RelaShtIdx: array[0..MaxSecOrder] of Int;
   NumRelaSecs: Int;
   SymtabIdx, StrtabIdx, ShstrtabIdx, NoteIdx: Int;
   TotalShNum: Int;
-  I, J: Int;
+  I, J, Sid: Int;
   Sec: TElfWriterSection;
+  SName: string;
   Sym: TElfWriterSym;
   R: TContainerReloc;
 
@@ -768,8 +921,8 @@ var
   ShdrOff: Int64;
   CurOff: Int64;
 
-  SecFileOff: array[0..MaxSecOrder] of Int64;
-  RelaFileOff: array[0..MaxSecOrder] of Int64;
+  SecFileOff: array of Int64;
+  RelaFileOff: array of Int64;
   SymtabFileOff, StrtabFileOff, ShstrtabFileOff, NoteFileOff: Int64;
 
   SymtabBuf: TByteBuf;
@@ -777,16 +930,17 @@ var
   SymSecIdx: Int;
   StInfo: Int;
 
-  RelaBuf: array[0..MaxSecOrder] of TByteBuf;
-  RelaCount: array[0..MaxSecOrder] of Int;
+  RelaBufs: TList<TByteBuf>;
+  RBuf: TByteBuf;
+  RelaCount: array of Int;
   SymRemapIdx: array of Int;
   LocalSyms, GlobalSyms: TList<Int>;
   OutBuf: TByteBuf;
 
   ShFlags: Int64;
   ShType: Int;
-  SecNameIdx: array[0..MaxSecOrder] of Int;
-  RelaNameIdx: array[0..MaxSecOrder] of Int;
+  SecNameIdx: array of Int;
+  RelaNameIdx: array of Int;
   SymtabNameIdx, StrtabNameIdx, ShstrtabNameIdx, NoteNameIdx: Int;
 
 begin
@@ -803,64 +957,81 @@ begin
   SecOrder[8] := cskUnwind;
   SecOrder[9] := cskImports;
 
-  NumDataSecs := 0;
-  for I := 0 to MaxSecOrder do
-  begin
-    SecPresent[I] := FSections[Ord(SecOrder[I])] <> nil;
-    if SecPresent[I] then
-    begin
-      SecShtIdx[I] := NumDataSecs + 1;
-      NumDataSecs := NumDataSecs + 1;
-    end
-    else
-      SecShtIdx[I] := 0;
-  end;
-
-  NumRelaSecs := 0;
-  for I := 0 to MaxSecOrder do
-  begin
-    if SecPresent[I] and (GetSection(SecOrder[I]).RelocCount > 0) then
-    begin
-      RelaShtIdx[I] := NumDataSecs + NumRelaSecs + 1;
-      NumRelaSecs := NumRelaSecs + 1;
-    end
-    else
-      RelaShtIdx[I] := 0;
-  end;
-
-  { An empty .note.GNU-stack section marks the stack non-executable.
-    Without it the kernel/linker default to an executable stack — a
-    security regression relative to GNU as output. }
-  NoteIdx      := NumDataSecs + NumRelaSecs + 1;
-  SymtabIdx    := NoteIdx + 1;
-  StrtabIdx    := SymtabIdx + 1;
-  ShstrtabIdx  := StrtabIdx + 1;
-  TotalShNum   := ShstrtabIdx + 1;
-
-  { All large per-element-built tables use amortized TByteBuf, not string
-    concatenation. }
+  EmitIds := TList<Int>.Create();
+  RelaSecs := TList<Int>.Create();
+  RelaBufs := TList<TByteBuf>.Create();
   Strtab := TByteBuf.Create();
   Shstrtab := TByteBuf.Create();
   SymtabBuf := TByteBuf.Create();
-  for I := 0 to MaxSecOrder do
-    RelaBuf[I] := nil;
   LocalSyms := TList<Int>.Create();
   GlobalSyms := TList<Int>.Create();
   OutBuf := nil;
   try
+    for I := 0 to MaxSecOrder do
+      if FSections[Ord(SecOrder[I])] <> nil then
+        EmitIds.Add(Ord(SecOrder[I]));
+    for I := 0 to FSubSections.Count - 1 do
+      EmitIds.Add(Length(FSections) + I);
+
+    NumDataSecs := EmitIds.Count;
+    SetLength(SecIdToShtIdx, Length(FSections) + FSubSections.Count);
+    for I := 0 to Length(SecIdToShtIdx) - 1 do
+      SecIdToShtIdx[I] := 0;
+    for I := 0 to NumDataSecs - 1 do
+      SecIdToShtIdx[EmitIds.Get(I)] := I + 1;
+
+    SetLength(RelaShtIdx, NumDataSecs);
+    NumRelaSecs := 0;
+    for I := 0 to NumDataSecs - 1 do
+    begin
+      Sec := GetSectionById(EmitIds.Get(I));
+      if Sec.RelocCount > 0 then
+      begin
+        RelaSecs.Add(I);
+        RelaShtIdx[I] := NumDataSecs + NumRelaSecs + 1;
+        NumRelaSecs := NumRelaSecs + 1;
+      end
+      else
+        RelaShtIdx[I] := 0;
+    end;
+
+    { An empty .note.GNU-stack section marks the stack non-executable.
+      Without it the kernel/linker default to an executable stack — a
+      security regression relative to GNU as output. }
+    NoteIdx      := NumDataSecs + NumRelaSecs + 1;
+    SymtabIdx    := NoteIdx + 1;
+    StrtabIdx    := SymtabIdx + 1;
+    ShstrtabIdx  := StrtabIdx + 1;
+    TotalShNum   := ShstrtabIdx + 1;
+
+    SetLength(SecNameIdx, NumDataSecs);
+    SetLength(SecFileOff, NumDataSecs);
+    SetLength(RelaNameIdx, NumRelaSecs);
+    SetLength(RelaFileOff, NumRelaSecs);
+    SetLength(RelaCount, NumRelaSecs);
+
     { Build .strtab — symbol name string table (starts with NUL byte) }
     Strtab.PushByte(0);
 
     { Build .shstrtab — section name string table }
     Shstrtab.PushByte(0);
-    for I := 0 to MaxSecOrder do
+    for I := 0 to NumDataSecs - 1 do
     begin
-      SecNameIdx[I] := 0;
-      RelaNameIdx[I] := 0;
-      if SecPresent[I] then
-        SecNameIdx[I] := ElfAddStrtabBB(Shstrtab, SectionName(SecOrder[I]));
-      if RelaShtIdx[I] > 0 then
-        RelaNameIdx[I] := ElfAddStrtabBB(Shstrtab, '.rela' + SectionName(SecOrder[I]));
+      Sec := GetSectionById(EmitIds.Get(I));
+      if Sec.Name <> '' then
+        SName := Sec.Name
+      else
+        SName := SectionName(Sec.Kind);
+      SecNameIdx[I] := ElfAddStrtabBB(Shstrtab, SName);
+    end;
+    for I := 0 to NumRelaSecs - 1 do
+    begin
+      Sec := GetSectionById(EmitIds.Get(RelaSecs.Get(I)));
+      if Sec.Name <> '' then
+        SName := Sec.Name
+      else
+        SName := SectionName(Sec.Kind);
+      RelaNameIdx[I] := ElfAddStrtabBB(Shstrtab, '.rela' + SName);
     end;
     NoteNameIdx     := ElfAddStrtabBB(Shstrtab, '.note.GNU-stack');
     SymtabNameIdx   := ElfAddStrtabBB(Shstrtab, '.symtab');
@@ -896,13 +1067,13 @@ begin
         SymSecIdx := SHN_UNDEF
       else
       begin
-        SymSecIdx := 0;
-        for J := 0 to MaxSecOrder do
-          if SecPresent[J] and (SecOrder[J] = Sym.Section) then
-          begin
-            SymSecIdx := SecShtIdx[J];
-            break;
-          end;
+        Sid := Sym.SectionId;
+        if Sid < 0 then
+          Sid := Ord(Sym.Section);
+        if (Sid >= 0) and (Sid < Length(SecIdToShtIdx)) then
+          SymSecIdx := SecIdToShtIdx[Sid]
+        else
+          SymSecIdx := 0;
       end;
       StInfo := (SymBindToElf(Sym.Bind) shl 4) or SymTypeToElf(Sym.SType);
       ElfEmitSymBB(SymtabBuf, ElfAddStrtabBB(Strtab, Sym.Name), StInfo, 0,
@@ -916,13 +1087,13 @@ begin
         SymSecIdx := SHN_UNDEF
       else
       begin
-        SymSecIdx := 0;
-        for J := 0 to MaxSecOrder do
-          if SecPresent[J] and (SecOrder[J] = Sym.Section) then
-          begin
-            SymSecIdx := SecShtIdx[J];
-            break;
-          end;
+        Sid := Sym.SectionId;
+        if Sid < 0 then
+          Sid := Ord(Sym.Section);
+        if (Sid >= 0) and (Sid < Length(SecIdToShtIdx)) then
+          SymSecIdx := SecIdToShtIdx[Sid]
+        else
+          SymSecIdx := 0;
       end;
       StInfo := (SymBindToElf(Sym.Bind) shl 4) or SymTypeToElf(Sym.SType);
       ElfEmitSymBB(SymtabBuf, ElfAddStrtabBB(Strtab, Sym.Name), StInfo, 0,
@@ -930,16 +1101,16 @@ begin
     end;
 
     { Build .rela.* sections }
-    for I := 0 to MaxSecOrder do
+    for I := 0 to NumRelaSecs - 1 do
     begin
-      RelaBuf[I] := TByteBuf.Create();
+      RBuf := TByteBuf.Create();
+      RelaBufs.Add(RBuf);
       RelaCount[I] := 0;
-      if (not SecPresent[I]) or (RelaShtIdx[I] = 0) then Continue;
-      Sec := GetSection(SecOrder[I]);
+      Sec := GetSectionById(EmitIds.Get(RelaSecs.Get(I)));
       for J := 0 to Sec.RelocCount - 1 do
       begin
         R := Sec.Relocs[J];
-        ElfEmitRelaBB(RelaBuf[I], Int64(R.Offset),
+        ElfEmitRelaBB(RBuf, Int64(R.Offset),
                  SymRemapIdx[R.SymIndex],
                  RelocTypeToElf(R.RType), R.Addend);
         RelaCount[I] := RelaCount[I] + 1;
@@ -950,22 +1121,18 @@ begin
       then the section header table at the end. }
     CurOff := Int64(ELF64_EHDR_SIZE);
 
-    for I := 0 to MaxSecOrder do
+    for I := 0 to NumDataSecs - 1 do
     begin
-      SecFileOff[I] := Int64(0);
-      if not SecPresent[I] then Continue;
-      Sec := GetSection(SecOrder[I]);
+      Sec := GetSectionById(EmitIds.Get(I));
       if Sec.Align > 1 then
         CurOff := ElfAlignUp64(CurOff, Int64(Sec.Align));
       SecFileOff[I] := CurOff;
-      if (SecOrder[I] <> cskBss) and (SecOrder[I] <> cskTbss) then
+      if (Sec.Kind <> cskBss) and (Sec.Kind <> cskTbss) then
         CurOff := CurOff + Int64(Sec.Count);
     end;
 
-    for I := 0 to MaxSecOrder do
+    for I := 0 to NumRelaSecs - 1 do
     begin
-      RelaFileOff[I] := Int64(0);
-      if RelaShtIdx[I] = 0 then Continue;
       CurOff := ElfAlignUp64(CurOff, 8);
       RelaFileOff[I] := CurOff;
       CurOff := CurOff + Int64(RelaCount[I]) * ELF64_RELA_SIZE;
@@ -987,12 +1154,6 @@ begin
 
     ShdrOff := ElfAlignUp64(CurOff, 8);
 
-    { Assemble the final image into an amortized byte buffer.  Each fixed
-      piece (ELF header, section-header table) is built into a small local
-      string then bulk-copied in; section bodies and tables are bulk-copied;
-      padding is a single PadTo per gap.  This avoids the O(n^2) per-byte
-      `Buf := Buf + ...` growth that OOM-killed on the compiler's own
-      object. }
     OutBuf := TByteBuf.Create();
 
     { ELF header (64 bytes) built locally then appended. }
@@ -1022,21 +1183,19 @@ begin
     OutBuf.AppendBytes(Buf);
 
     { Emit section data bodies }
-    for I := 0 to MaxSecOrder do
+    for I := 0 to NumDataSecs - 1 do
     begin
-      if not SecPresent[I] then Continue;
-      Sec := GetSection(SecOrder[I]);
-      if (SecOrder[I] = cskBss) or (SecOrder[I] = cskTbss) then Continue;
+      Sec := GetSectionById(EmitIds.Get(I));
+      if (Sec.Kind = cskBss) or (Sec.Kind = cskTbss) then Continue;
       OutBuf.PadTo(Int32(SecFileOff[I]));
       OutBuf.AppendBytes(Sec.AsString());
     end;
 
     { Emit .rela.* bodies }
-    for I := 0 to MaxSecOrder do
+    for I := 0 to NumRelaSecs - 1 do
     begin
-      if RelaShtIdx[I] = 0 then Continue;
       OutBuf.PadTo(Int32(RelaFileOff[I]));
-      OutBuf.AppendBuf(RelaBuf[I]);
+      OutBuf.AppendBuf(RelaBufs.Get(I));
     end;
 
     { Emit .symtab }
@@ -1054,17 +1213,15 @@ begin
     { Pad to section header table }
     OutBuf.PadTo(Int32(ShdrOff));
 
-    { Section header table — built into a local string then appended. }
-    Buf := '';
+    { Section header table — appended directly to OutBuf in O(n) via TByteBuf. }
     { Entry 0: NULL }
-    ElfEmitShdr(Buf, 0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0);
+    ElfEmitShdrBB(OutBuf, 0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0);
 
     { Data sections }
-    for I := 0 to MaxSecOrder do
+    for I := 0 to NumDataSecs - 1 do
     begin
-      if not SecPresent[I] then Continue;
-      Sec := GetSection(SecOrder[I]);
-      case SecOrder[I] of
+      Sec := GetSectionById(EmitIds.Get(I));
+      case Sec.Kind of
         cskText:
         begin
           ShFlags := SHF_ALLOC or SHF_EXECINSTR;
@@ -1087,7 +1244,6 @@ begin
         end;
         cskTdata:
         begin
-          { initialised threadvars: the per-thread initialisation image }
           ShFlags := SHF_ALLOC or SHF_WRITE or SHF_TLS;
           ShType  := SHT_PROGBITS;
         end;
@@ -1098,95 +1254,75 @@ begin
         end;
         cskOpdf:
         begin
-          { OPDF debug section: alloc+write progbits, matching GNU as output
-            for `.section .opdf, "aw", @progbits`.  SHF_ALLOC makes it ride
-            into the loadable image so the debugger finds it by name. }
           ShFlags := SHF_ALLOC or SHF_WRITE;
           ShType  := SHT_PROGBITS;
         end;
         cskUnwind:
         begin
-          { exception unwind tables: alloc+write progbits, so the merged
-            section rides in the writable PT_LOAD (its anchor words are
-            relocated) }
           ShFlags := SHF_ALLOC or SHF_WRITE;
           ShType  := SHT_PROGBITS;
         end;
         cskImports:
         begin
-          { link metadata, not image content: no SHF_ALLOC, so the ELF
-            linker's section merger drops it }
           ShFlags := 0;
           ShType  := SHT_PROGBITS;
         end;
         cskInitArray:
         begin
-          { .init_array: an array of load-time constructor pointers the dynamic
-            loader runs (DT_INIT_ARRAY).  SHT_INIT_ARRAY rather than PROGBITS —
-            the linker recognises the type, not the name, when building the
-            DT_INIT_ARRAY entry.  Writable: the entries are relocated. }
           ShFlags := SHF_ALLOC or SHF_WRITE;
           ShType  := SHT_INIT_ARRAY;
         end;
       else
-        { cskTvars / cskIface are Mach-O-only section kinds and
-          never reach the ELF writer.  Without this arm they would inherit the
-          PREVIOUS iteration's ShFlags/ShType (neither is reset per loop) and
-          silently emit a malformed section header.  Fail loudly instead. }
         raise Exception.Create(
-          'ELF writer: unsupported section kind ' + IntToStr(Ord(SecOrder[I])));
+          'ELF writer: unsupported section kind ' + IntToStr(Ord(Sec.Kind)));
       end;
-      ElfEmitShdr(Buf, SecNameIdx[I], ShType, ShFlags, 0,
+      ElfEmitShdrBB(OutBuf, SecNameIdx[I], ShType, ShFlags, 0,
                SecFileOff[I], Int64(Sec.Size), 0, 0,
                Int64(Sec.Align), 0);
     end;
 
     { .rela.* sections }
-    for I := 0 to MaxSecOrder do
+    for I := 0 to NumRelaSecs - 1 do
     begin
-      if RelaShtIdx[I] = 0 then Continue;
-      ElfEmitShdr(Buf, RelaNameIdx[I], SHT_RELA,
+      ElfEmitShdrBB(OutBuf, RelaNameIdx[I], SHT_RELA,
                0, 0, RelaFileOff[I],
                Int64(RelaCount[I]) * ELF64_RELA_SIZE,
-               SymtabIdx,     { sh_link -> .symtab }
-               SecShtIdx[I],  { sh_info -> target section }
+               SymtabIdx,                    { sh_link -> .symtab }
+               RelaSecs.Get(I) + 1,          { sh_info -> target section }
                8, ELF64_RELA_SIZE);
     end;
 
     { .note.GNU-stack — empty, type PROGBITS, no flags (=> RW stack) }
-    ElfEmitShdr(Buf, NoteNameIdx, SHT_PROGBITS, 0, 0,
+    ElfEmitShdrBB(OutBuf, NoteNameIdx, SHT_PROGBITS, 0, 0,
              NoteFileOff, 0, 0, 0, 1, 0);
 
     { .symtab }
-    ElfEmitShdr(Buf, SymtabNameIdx, SHT_SYMTAB, 0, 0,
+    ElfEmitShdrBB(OutBuf, SymtabNameIdx, SHT_SYMTAB, 0, 0,
              SymtabFileOff, Int64(SymtabBuf.Count),
              StrtabIdx,     { sh_link -> .strtab }
              FirstGlobal,   { sh_info = index of first global sym }
              8, ELF64_SYM_SIZE);
 
     { .strtab }
-    ElfEmitShdr(Buf, StrtabNameIdx, SHT_STRTAB, 0, 0,
+    ElfEmitShdrBB(OutBuf, StrtabNameIdx, SHT_STRTAB, 0, 0,
              StrtabFileOff, Int64(Strtab.Count),
              0, 0, 1, 0);
 
     { .shstrtab }
-    ElfEmitShdr(Buf, ShstrtabNameIdx, SHT_STRTAB, 0, 0,
+    ElfEmitShdrBB(OutBuf, ShstrtabNameIdx, SHT_STRTAB, 0, 0,
              ShstrtabFileOff, Int64(Shstrtab.Count),
              0, 0, 1, 0);
 
-    { Append the section-header table and materialise the final image. }
-    OutBuf.AppendBytes(Buf);
+    { Materialise the final image. }
     Result := OutBuf.AsString();
   finally
     OutBuf.Free();
     Strtab.Free();
     Shstrtab.Free();
     SymtabBuf.Free();
-    { RelaBuf elements are ARC-owned: the scope-exit walk releases each
-      element of the static-array local (BUG-016), so no manual per-element
-      Free here — that would be the second decrement of the same reference.
-      (A[I].Free() nils the slot since the BUG-016 groundwork, so a manual
-      loop would be a safe no-op for the walk — but redundant.) }
+    RelaBufs.Free();
+    RelaSecs.Free();
+    EmitIds.Free();
     LocalSyms.Free();
     GlobalSyms.Free();
   end;

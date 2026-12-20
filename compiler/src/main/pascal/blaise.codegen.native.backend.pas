@@ -80,6 +80,7 @@ type
     FTarget:    TTargetDesc;
     FSymTable:  TSymbolTable;     { not owned }
     FDebugMode: Boolean;
+    FOptLevel:  Int;              { 0=-O0, 1=-O1, 2=-O2, 3=-O3, 4=-Os, 5=-Oz }
     { Separate-compilation (incremental unit) mode: suppress the once-per-program
       TObject/TCustomAttribute system defs, which the program object provides —
       emitting them in each unit object would collide at link time. }
@@ -311,6 +312,7 @@ type
       info override this; the default ignores the facts object. }
     procedure SetDebugFacts(AFacts: TDbgFacts); virtual;
     procedure SetDebugMode(AEnabled: Boolean);
+    procedure SetOptLevel(ALevel: Int); virtual;
 
     { Lower a whole program to assembly text and return it. }
     function GenerateProgram(AProg: TProgram): string;
@@ -393,6 +395,7 @@ begin
   inherited Create();
   FTarget   := ATarget;
   FSymTable := nil;
+  FOptLevel := 2;
   FAsm      := TStringBuilder.Create();
   FEmittedGenericFuncs := TStringList.Create();
   FEmittedGenericFuncs.CaseSensitive := True;
@@ -467,6 +470,11 @@ end;
 procedure TNativeBackend.SetDebugMode(AEnabled: Boolean);
 begin
   FDebugMode := AEnabled;
+end;
+
+procedure TNativeBackend.SetOptLevel(ALevel: Int);
+begin
+  FOptLevel := ALevel;
 end;
 
 procedure TNativeBackend.Emit(const ALine: string);
