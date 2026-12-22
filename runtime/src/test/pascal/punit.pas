@@ -1089,7 +1089,7 @@ begin
   S := ASuite;
   P := -1;
   for I := 0 to Length(N) - 1 do
-    if ATestName[I] = '.' then
+    if N[I] = '.' then
       P := I;
   if P >= 0 then
     begin

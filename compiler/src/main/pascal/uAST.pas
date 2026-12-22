@@ -183,7 +183,7 @@ type
     IsInterfaceCall:     Boolean;     { set by uSemantic — zero-arg method call through interface itab }
     [Unretained] ResolvedClassType:   TTypeDesc;  { not owned; set when IsInterfaceCall — the interface descriptor }
     IsGlobal:            Boolean;     { set by uSemantic — RecordName is a program-level global }
-    IsClassNameAccess:   Boolean;     { set by uSemantic — .ClassName built-in on a class instance }
+    IsClassNameAccess:   Boolean;     { set by uSemantic — .ClassName built-in on a class instance or class reference }
     IsClassTypeAccess:   Boolean;     { set by uSemantic — .ClassType built-in: returns metaclass (typeinfo ptr) }
     IsBuiltinToString:   Boolean;     { set by uSemantic — .ToString built-in: virtual dispatch via vtable slot 1 }
     IsVarParam:          Boolean;     { set by uSemantic — RecordName is a var parameter (record by-ref) }
@@ -192,6 +192,7 @@ type
     IsArrayAccess: Boolean;   { set by uSemantic — PropIndexExpr subscripts an array field: R.Arr[I] }
     IsClassVarRead:   Boolean; { set by uSemantic — TypeName.StaticVar read; lower as a global load of ClassVarEmitName }
     ClassVarEmitName: string;  { mangled global label for an IsClassVarRead access }
+    [Unretained] ClassVarSym: TSymbol;  { set by uSemantic with IsClassVarRead -- the static var }
     IsWeakRef:        Boolean; { set by uSemantic with IsClassVarRead -- the static
                                  var is [Weak]: codegen reads it through _WeakLoad,
                                  never as a plain load }

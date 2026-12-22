@@ -4,13 +4,14 @@ description: |
   Cut a new Blaise compiler release from the macOS arm64 development host.
   Bumps the version in Blaise.pas + project.xml + uCompilerId.pas, builds and
   verifies every self-hosting fixpoint on macOS, runs the full suite on macOS
-  and on the Linux x86-64 VM, commits, tags, archives the macOS stage-2 binary
+  and on the Linux x86-64 VM, compares benchmark performance with the
+  previous release (stopping on a regression), commits, tags, archives the macOS stage-2 binary
   under releases/vX.Y.Z/ (NOT committed -- releases/ is gitignored), cross-
   compiles the Linux, FreeBSD and Windows x86-64 binaries (the Linux one
   proven byte-identical to its own Linux self-build, the Windows one to its
   self-build in the Windows guest), builds self-contained macOS, Linux and
   FreeBSD release tarballs and a Windows zip (binary + blaise.cfg + RTL +
-  stdlib source; the three tarballs also carry the pdr debugger and pdr-dap,
+  stdlib source; every archive also carries the pdr debugger and pdr-dap,
   built and tested on each platform),
   renames + refreshes the -pre bootstrap dir, writes the community post +
   changelog into releases/, then bumps to the next -SNAPSHOT version.  Use
@@ -47,10 +48,10 @@ suffix (0.15.0 -> 0.16.0-SNAPSHOT).  Confirm with the user if unsure.
 | `freebsd-x86_64` | cross-compiled on the Mac | ELF shape + version string here; the master CI `freebsd-crosscheck` job runs the self-host fixpoint and the full suite in a FreeBSD VM |
 | `windows-x86_64` | cross-compiled on the Mac | `scripts/windows-vm.sh selfhost` (byte-identical self-build in the Windows guest, `WINDOWS_SELFHOST_OK`) + the zip unpacked and used there; the CI `windows-check` job repeats the gate on real x64 hardware |
 
-The macOS, Linux and FreeBSD tarballs also ship the **pdr** debugger and
-**pdr-dap** (its Debug Adapter Protocol server, which Hexagram uses), built
-from the opdebugger repository (Step 5b).  The Windows zip has no pdr until
-its Windows adapter (`pdr_windows_debug.pas`, never run) works.
+Every archive also ships the **pdr** debugger and **pdr-dap** (its Debug
+Adapter Protocol server, which Hexagram uses), built from the opdebugger
+repository (Step 5b): `pdr.exe` and `pdr-dap.exe` in the Windows zip, which
+needs opdebugger 471a780 (2026-12-21) or later.
 
 The compiler also accepts `linux-i386` and `linux-arm64`.  They are NOT
 release targets: no tarball, unless the user asks for one.
@@ -232,6 +233,43 @@ Every program must build and behave as its source says.  A failure here is
 a release blocker like any suite failure: fix it with a test (unit + e2e),
 then re-run Steps 2-3.
 
+### Step 3c -- compare performance with the previous release (macOS)
+
+A release must not make generated code slower without anyone deciding so.
+With the stage-2 compiler from Step 2 still in `compiler/target/blaise`, and
+before `releases/v<X.Y.Z>/` exists (so the newest archived release is the
+previous one):
+
+```bash
+tools/performance/compare-releases.sh > releases/benchmarks-v<X.Y.Z>.txt
+echo "exit=$?"                   # 0: no regression; 1: regression; 2: error
+cat releases/benchmarks-v<X.Y.Z>.txt
+tools/performance/run-benchmarks.sh | tee -a releases/benchmarks-v<X.Y.Z>.txt
+```
+
+`compare-releases.sh` builds `tools/performance/bench_*.pas` with the
+previous release (against the stdlib of its git tag) and with the new
+compiler, checks every output, and compares runtime (best of 5), compile
+time and binary size.  It takes about 45 seconds.  `run-benchmarks.sh` adds
+the reference comparison with FPC and the JVM.  Run nothing else on the Mac
+meanwhile: these are wall times.
+
+- **exit 0** -- go on.
+- **exit 1** (a `REGRESSION` row) -- run the script once more to rule out
+  noise.  If the regression stays, **stop** and show the table to the user,
+  then ask via AskUserQuestion whether to investigate before the release, or
+  to release anyway (for example, because a correctness fix made the code
+  slower).  If they accept it, record their reason in the results-log entry
+  and in the changelog.
+- **exit 2** -- a build or output error: a release blocker like a suite
+  failure.  An old release that cannot build a newer benchmark is not an
+  error; that row shows `-`.
+
+Then add a dated entry for the release to `tools/performance/results.txt`
+(newest first, in the format of the entries already there): the host, both
+tables, and a note on what changed.  It is committed in Step 8, after the
+version bump, so it does not disturb Step 4's three-file commit.
+
 ## Step 4 -- commit and tag
 
 ```bash
@@ -348,31 +386,109 @@ the user publishes, or have the user try the tarball on a FreeBSD box.
 
 ## Step 5b -- build and test pdr for the tarballs
 
-pdr is a Free Pascal project: `/nas/data/devel/opdebugger`
-(`github.com/graemeg/opdebugger`).  Its `project.xml` declares
-`<compilers>` fpc, so PasBuild uses FPC even when `PASBUILD_COMPILER` names
-Blaise.  Build `pdr-cli` (the `pdr` binary) and `pdr-dap` natively on each
-platform with FPC 3.2.2 or later, from an opdebugger **release tag**, and
-test them against programs built by **this release's** compiler.
+pdr is built with Blaise: `/nas/data/devel/opdebugger`
+(`github.com/graemeg/opdebugger`), whose `project.xml` requires Blaise
+0.17.0-SNAPSHOT or later.  Build `pdr-cli` (the `pdr` binary) and `pdr-dap`
+from an opdebugger **release tag** with **this release's** compiler, and
+test them against programs built by that compiler.
 
 **When an opdebugger release already covers this Blaise release, reuse its
 binaries instead of rebuilding.**  An opdebugger release (`gh release view
 v<pdr-ver> -R graemeg/opdebugger`) publishes `pdr-v<pdr-ver>-<target>.tar.gz`
-for the three targets, built and tested exactly as below.  It covers this
+for macOS, Linux and FreeBSD and `pdr-v<pdr-ver>-windows-x86_64.zip`, built
+and tested exactly as below.  It covers this
 release when its suites ran against the compiler source being released (the
 same master commit, give or take the version bump): copy `pdr` and `pdr-dap`
 from each archive into `releases/v$V/pdr/<target>/` and skip to Step 6.
-(v0.16.2 shipped pdr v0.5.0 this way.)  Otherwise build from opdebugger's
+(v0.16.2 shipped pdr v0.5.0 this way; pdr v0.6.0, the first with Windows,
+was cut from Blaise master 1861b8d5 for v0.17.0.)  Otherwise build from opdebugger's
 newest tag, or cut an opdebugger release first; ask the user which.
 
-| Target | Build | Test |
-|---|---|---|
-| `macos-arm64` | here: `pasbuild compile -m pdr-cli` and `-m pdr-dap` (Homebrew FPC) | `tests/integration-blaise/run_tests.sh`, `tests/dap-integration/run_tests.sh`, `tests/macos-adapter/run_tests.sh` |
-| `linux-x86_64` | a clone in the OrbStack VM (`apt` FPC) | the Debian 12 QEMU VM, `scripts/linux-qemu.sh` in opdebugger: Rosetta does not implement ptrace, so pdr cannot be tested in OrbStack |
-| `freebsd-x86_64` | in the FreeBSD VM (`scripts/freebsd-vm.sh`; `su -m root -c 'pkg install -y fpc git bash python3'`), with a FreeBSD Blaise cross-built here for the tests | the same two suites in the VM |
+Every binary is built **here**: macOS natively with PasBuild, Linux,
+FreeBSD and Windows by cross-compiling.  Only the tests run in the VMs.
 
-Run the suites with `BLAISE_ROOT=<a Blaise tree> BLAISE=<that platform's
-release compiler>`.  Every suite must pass, except a known pdr limitation
+| Target | Build (here) | Test |
+|---|---|---|
+| `macos-arm64` | `pasbuild compile -m pdr-cli --compiler releases/v$V/blaise`, then `-m pdr-dap` | `tests/integration-blaise/run_tests.sh`, `tests/dap-integration/run_tests.sh`, `tests/macos-adapter/run_tests.sh` |
+| `linux-x86_64` | cross-compile with `--target linux-x86_64` (below) | the two suites in the Debian 12 QEMU VM, `scripts/linux-qemu.sh` in opdebugger: Rosetta does not implement ptrace, so pdr cannot be tested in OrbStack |
+| `freebsd-x86_64` | cross-compile with `--target freebsd-x86_64` (below) | the two suites in the FreeBSD VM (`scripts/freebsd-vm.sh`) |
+| `windows-x86_64` | cross-compile with `--target windows-x86_64` (below) | the two suites run here, driving pdr in the Windows guest over ssh (below) |
+
+Build macOS first: PasBuild writes `pdr-cli/target/version.inc` and
+`build-date.inc`, which `pdr_main.pas` embeds (EMBEDSTR) and the cross
+builds reuse.  For each VM target, stage a tree that holds that platform's
+Blaise (the release binary Step 5 built, with the compiler, RTL and stdlib
+source and a `blaise.cfg` beside it) and the cross-built pdr:
+
+```bash
+B=releases/v$V/blaise; OPD=/nas/data/devel/opdebugger; TAG=v<pdr-ver>
+for T in linux-x86_64 freebsd-x86_64; do
+  ST=/tmp/pdr-stage-$T; rm -rf $ST; UC=$(mktemp -d)
+  mkdir -p $ST/blaise/compiler/target $ST/blaise/compiler/src/main $ST/blaise/stdlib/src/main $ST/opdebugger
+  cp target/rel/${T%-x86_64}/blaise $ST/blaise/compiler/target/blaise   # from Step 5
+  cp -R compiler/src/main/pascal $ST/blaise/compiler/src/main/
+  cp -R stdlib/src/main/pascal $ST/blaise/stdlib/src/main/
+  printf 'rtl-src=../src/main/pascal\nunit-path=../../stdlib/src/main/pascal\n' \
+    > $ST/blaise/compiler/target/blaise.cfg
+  (cd $OPD && git archive $TAG) | tar x -C $ST/opdebugger
+  O=$ST/opdebugger; mkdir -p $O/pdr-cli/target $O/pdr-dap/target
+  cp $OPD/pdr-cli/target/*.inc $O/pdr-cli/target/
+  U=(--unit-path $O/opdf-lib/src/main/pascal --unit-path $O/pdr-core/src/main/pascal
+     --unit-path $O/pdr-adapters/src/main/pascal)
+  # blaise drops .o files in its working directory: run it from a scratch one
+  (cd $UC && $B --target $T --source $O/pdr-cli/src/main/pascal/pdr_main.pas \
+      --output $O/pdr-cli/target/pdr "${U[@]}" &&
+   $B --target $T --source $O/pdr-dap/src/main/pascal/pdr_dap.pas \
+      --output $O/pdr-dap/target/pdr-dap "${U[@]}")
+  COPYFILE_DISABLE=1 tar czf $ST.tgz --no-xattrs -C $ST .
+done
+```
+
+Unpack each in its guest from a file, not a pipe (`ssh ... 'mkdir -p
+~/work-pdr && tar xzf - -C ~/work-pdr' < /tmp/pdr-stage-$T.tgz`), then run
+both suites from `~/work-pdr/opdebugger` with
+`BLAISE_ROOT=~/work-pdr/blaise BLAISE=~/work-pdr/blaise/compiler/target/blaise`.
+The FreeBSD image has no `bash` or `python3`, which the suites need; root
+has no password there:
+`su -m root -c "env ASSUME_ALWAYS_YES=yes pkg install -y bash python3" < /dev/null`.
+Delete `~/work-pdr` afterwards, and stop a VM you started.
+
+**Windows** needs no staged Blaise: the suites run on the Mac, cross-compile
+their programs with `PDR_TARGET`, and copy them with pdr into the guest
+(`scripts/windows-pdr-run.sh` and `scripts/windows-pdr-dap.sh` in
+opdebugger).  Build from the same opdebugger tree as above, run from the
+untarred tag:
+
+```bash
+T=windows-x86_64; ST=/tmp/pdr-stage-$T; rm -rf $ST; UC=$(mktemp -d)
+mkdir -p $ST/opdebugger; (cd $OPD && git archive $TAG) | tar x -C $ST/opdebugger
+O=$ST/opdebugger; mkdir -p $O/pdr-cli/target $O/pdr-dap/target
+cp $OPD/pdr-cli/target/*.inc $O/pdr-cli/target/
+U=(--unit-path $O/opdf-lib/src/main/pascal --unit-path $O/pdr-core/src/main/pascal
+   --unit-path $O/pdr-adapters/src/main/pascal)
+(cd $UC && $B --target $T --source $O/pdr-cli/src/main/pascal/pdr_main.pas \
+    --output $O/pdr-cli/target/pdr.exe "${U[@]}" &&
+ $B --target $T --source $O/pdr-dap/src/main/pascal/pdr_dap.pas \
+    --output $O/pdr-dap/target/pdr-dap.exe "${U[@]}")
+scripts/windows-vm.sh start      # if it is not running
+cd $O
+PDR_TARGET=$T PDR_RUNNER=$O/scripts/windows-pdr-run.sh PDR_WIN_PDR=$O/pdr-cli/target/pdr.exe \
+  PDR_SKIP_TESTS=test_22_watchpoint BLAISE=$OLDPWD/$B BLAISE_ROOT=$OLDPWD \
+  bash tests/integration-blaise/run_tests.sh
+PDR_TARGET=$T PDR_DAP=$O/scripts/windows-pdr-dap.sh PDR_STAGE=$O/scripts/windows-pdr-dap.sh \
+  PDR_WIN_PDR_DAP=$O/pdr-dap/target/pdr-dap.exe BLAISE=$OLDPWD/$B BLAISE_ROOT=$OLDPWD \
+  bash tests/dap-integration/run_tests.sh
+cd -
+scripts/windows-vm.sh ssh 'cd /d C:\blaise-test && rmdir /s /q pdr-it pdr-dap'
+```
+
+The guest is Windows on Arm running the x64 programs under emulation, which
+keeps no debug registers: `test_22_watchpoint` is skipped there (pdr reports
+that watchpoints are unavailable), so watchpoints on Windows are untested and
+the release notes say so.  Everything else must pass.  If the guest cannot be
+started, ship the zip without pdr and say so in the report.
+
+Every suite must pass, except a known pdr limitation
 the release notes state (see opdebugger's `TODO.txt`; Linux has traced
 threads since opdebugger 13c4fd1, 2026-12-04, so `test_41_thread_breakpoint`
 must pass on every platform now).  A new failure is a pdr bug: fix it in
@@ -382,9 +498,18 @@ same source.
 Keep the binaries where Step 6 reads them (`releases/` is gitignored):
 
 ```bash
-for T in macos-arm64 linux-x86_64 freebsd-x86_64; do
-  mkdir -p releases/v$V/pdr/$T      # then copy pdr and pdr-dap into each
+for T in macos-arm64 linux-x86_64 freebsd-x86_64 windows-x86_64; do
+  mkdir -p releases/v$V/pdr/$T
 done
+cp /nas/data/devel/opdebugger/pdr-cli/target/pdr /nas/data/devel/opdebugger/pdr-dap/target/pdr-dap \
+  releases/v$V/pdr/macos-arm64/
+for T in linux-x86_64 freebsd-x86_64; do
+  cp /tmp/pdr-stage-$T/opdebugger/pdr-cli/target/pdr \
+     /tmp/pdr-stage-$T/opdebugger/pdr-dap/target/pdr-dap releases/v$V/pdr/$T/
+done
+cp /tmp/pdr-stage-windows-x86_64/opdebugger/pdr-cli/target/pdr.exe \
+   /tmp/pdr-stage-windows-x86_64/opdebugger/pdr-dap/target/pdr-dap.exe \
+   releases/v$V/pdr/windows-x86_64/
 releases/v$V/pdr/macos-arm64/pdr --version   # PDR (Pascal Debug Reference) <ver>
 ```
 
@@ -412,7 +537,8 @@ blaise-v<X.Y.Z>-<os>-<cpu>/
   hello.pas         a sample program
   USAGE.txt         quick start
   README.adoc  NOTICE  LICENSE
-  pdr  pdr-dap      the debugger and its DAP server (not in the Windows zip)
+  pdr  pdr-dap      the debugger and its DAP server (pdr.exe, pdr-dap.exe
+                    in the Windows zip)
   LICENSE-pdr       pdr's licence (BSD-3-Clause, opdebugger's LICENSE)
 ```
 
@@ -502,6 +628,10 @@ cp target/rel/windows/blaise.exe "$D/blaise.exe"
 cp compiler/src/main/pascal/*.pas "$D/rtl-src/"
 cp stdlib/src/main/pascal/*.pas   "$D/stdlib-src/"
 cp README.adoc NOTICE LICENSE "$D/"
+P=releases/v$V/pdr/windows-x86_64
+[ -f "$P/pdr.exe" ] && [ -f "$P/pdr-dap.exe" ] || { echo "missing pdr for windows-x86_64"; exit 1; }
+cp "$P/pdr.exe" "$P/pdr-dap.exe" "$D/"
+cp /nas/data/devel/opdebugger/LICENSE "$D/LICENSE-pdr"
 printf '%s\r\n' '# Blaise compiler configuration.  Relative paths resolve against this' \
   "# file's directory, so the compiler finds its RTL + stdlib source." \
   'rtl-src=rtl-src' 'unit-path=stdlib-src' > "$D/blaise.cfg"
@@ -513,7 +643,14 @@ printf '%s\r\n' 'Blaise -- self-contained toolchain.  From this directory:' \
   'blaise.exe itself, keep blaise.cfg, rtl-src\ and stdlib-src\ beside it, or' \
   'pass --rtl-src DIR --unit-path DIR explicitly.  A program that uses' \
   'Net.Tls needs OpenSSL 3 (libssl-3-x64.dll, libcrypto-3-x64.dll) on the' \
-  'DLL search path.  See README.adoc.' > "$D/USAGE.txt"
+  'DLL search path.  See README.adoc.' '' \
+  'Debugger: pdr (Pascal Debug Reference, BSD-3-Clause -- LICENSE-pdr) is' \
+  'included.  Build with --debug-opdf, then debug:' \
+  '    blaise.exe --source hello.pas --output hello --debug-opdf' \
+  '    pdr.exe hello.exe' \
+  'pdr-dap.exe is the same debugger as a Debug Adapter Protocol server, for' \
+  'IDEs.  Hardware watchpoints need the x64 debug registers, which Windows' \
+  'on Arm does not emulate.' > "$D/USAGE.txt"
 ( cd "$STAGING" && rm -f "$OLDPWD/releases/$DIRNAME.zip" && zip -qr -X "$OLDPWD/releases/$DIRNAME.zip" "$DIRNAME" )
 rm -rf "$STAGING"
 unzip -l releases/$DIRNAME.zip | head -6
@@ -559,8 +696,10 @@ And the Windows zip, unpacked and used in the guest (`tar` there reads zip):
 KEY=${BLAISE_WINDOWS_KEY:-$HOME/.ssh/blaise_windows}
 scp -q -i "$KEY" -P 2222 releases/blaise-v$V-windows-x86_64.zip blaise@127.0.0.1:C:/blaise-test/rel.zip
 scripts/windows-vm.sh ssh "cd /d C:\blaise-test && rmdir /s /q relzip 2>nul & mkdir relzip && tar -xf rel.zip -C relzip && cd relzip\blaise-v$V-windows-x86_64 && blaise.exe --source hello.pas --output hello && hello.exe"
+scripts/windows-vm.sh ssh "cd /d C:\blaise-test\relzip\blaise-v$V-windows-x86_64 && blaise.exe --source hello.pas --output dbg --debug-opdf && (echo run& echo break hello.pas:3& echo continue& echo callstack& echo continue& echo quit) > cmds && pdr.exe --source cmds dbg.exe"
 scripts/windows-vm.sh ssh "cd /d C:\blaise-test && rmdir /s /q relzip & del rel.zip"
-# must print: Hello from Blaise!
+# must print: Hello from Blaise!  The pdr session shows a frame in
+# hello.pas and exits 0.
 ```
 
 **Never `git add` binaries or tarballs.**  `releases/` and `target/` are
@@ -614,6 +753,14 @@ git diff --cached --stat   # three files, version lines only
 git commit -m "chore: begin v<next-minor>.0-dev cycle"
 ```
 
+Then commit the results-log entry from Step 3c on its own:
+
+```bash
+git add tools/performance/results.txt
+git diff --cached --stat   # one file
+git commit -m "Record the benchmarks of v<X.Y.Z>"
+```
+
 ### Step 8b -- advance the CI bootstrap anchor (REQUIRED)
 
 The anchor must always be the release just cut: set `STAGE1_TAG` in
@@ -649,6 +796,11 @@ git log $PREV..v<X.Y.Z> --oneline | grep ' feat'   # features; also ' fix', ' pe
   compiles and runs: write it to the scratchpad and build it with
   `compiler/target/blaise`; for codegen-sensitive features also cross-compile
   with `--target linux-x86_64` and run it on the VM.
+- Include the headline speed-ups against the previous release from
+  `releases/benchmarks-v<X.Y.Z>.txt` (Step 3c): a short "faster" call-out
+  with the two or three largest runtime gains and the compile-time change,
+  in percent.  Quote only figures from that file, and mention none if
+  nothing improved noticeably.
 - Cover: headline wins, the platforms shipped (macOS arm64 is the primary
   development host from v0.15.0), language/stdlib additions, hardening, notable
   internals, the fixpoint line count and test count, and a call to action
@@ -663,6 +815,9 @@ git log $PREV..v<X.Y.Z> --oneline | grep ' feat'   # features; also ' fix', ' pe
 - A "Release artefacts" section listing the four archives and how each
   binary was verified (the table under "Shipped targets"), and which carry
   pdr.  pdr's known limitations (Step 5b) go under "Debugging".
+- Under "Performance", the headline changes against the previous release
+  from `releases/benchmarks-v<X.Y.Z>.txt` (Step 3c), and any regression the
+  user accepted, with its reason.
 - Close with the fixpoint line count and the test count.
 
 ## Step 10 -- report to the user
@@ -673,6 +828,8 @@ git log $PREV..v<X.Y.Z> --oneline | grep ' feat'   # features; also ' fix', ' pe
   INITORDER_FIXPOINT_OK, LINUX_SELFHOST_IDENTICAL, WINDOWS_SELFHOST_OK.
 - Test counts: macOS suite + stdlib; Linux VM suite + stdlib (and the Rosetta
   artefact).
+- The `RESULT:` line of `compare-releases.sh` (Step 3c), the largest changes
+  against the previous release, and any accepted regression.
 - `releases/v<X.Y.Z>/blaise`; the `-pre` dir renamed and refreshed.
 - The four archives to upload:
   `releases/blaise-v<X.Y.Z>-macos-arm64.tar.gz`,
@@ -755,8 +912,11 @@ git log $PREV..v<X.Y.Z> --oneline | grep ' feat'   # features; also ' fix', ' pe
   --no-mac-metadata`, GNU tar warns about `com.apple.provenance` for every
   file a Linux user unpacks (the v0.15.0 tarballs had this).
 - **Testing pdr in OrbStack.**  Rosetta has no ptrace: every breakpoint and
-  register read fails with "Success".  Build Linux pdr there, test it in the
-  QEMU VM.
+  register read fails with "Success".  Cross-build Linux pdr here, test it
+  in the QEMU VM.
+- **Cross-building pdr without `version.inc`.**  `pdr_main.pas` embeds
+  `pdr-cli/target/version.inc`, which only PasBuild writes: build macOS pdr
+  first and copy the `.inc` files into each stage.
 - **`pdr-dap --help`.**  It is a server: it waits on stdin and never exits.
 - **`gtimeout` on macOS.**  The Mac has `timeout`; scripts in this skill use
   that.

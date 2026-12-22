@@ -110,6 +110,20 @@ reference that does not own it (an `[Unretained]` back-pointer from a child
 it is freeing); the reference count is parked away from zero for the length
 of the destruction, so such a pair has no effect.
 
+A reference taken during the destruction must also be dropped before it
+ends.  A destructor that stores `Self` in a global or a field, or hands it to
+a closure kept for later (a worker thread queueing work while its owner joins
+it), would leave that reference pointing at freed memory.  Nor may the destruction release the instance more often than it retains it,
+as a reference that never owned it would when dropped.  Before it frees the
+block, the runtime checks that the count is back where it was parked, and
+otherwise stops the program with runtime error 204 (xref:0037-fatal-runtime-errors.adoc#adr-0037[ADR-0037]).
+
+An assignment stores its new value before it releases the old one, so code
+that the release runs (the old instance's destructor) finds the new value,
+or nil, in the target, never the instance being destroyed.  A destructor
+that clears the variable it was released from (`if G = Self then G := nil`)
+therefore finds `G` already changed and releases nothing a second time.
+
 == Known limitation: reference cycles
 
 ARC cannot automatically collect reference cycles. Blaise provides two
@@ -212,6 +226,13 @@ type pool that outlives the AST).
 `Free` on a `[Weak]` or `[Unretained]` reference releases nothing, since
 the reference holds nothing: `W.Free()` is `W := nil`, which leaves the
 object to its owners.
+The receiver is the slot itself, however it is written: through a cast
+(`TBase(W).Free()`, `(W as TBase).Free()`) or through a property that reads
+a field directly, `Free` clears that variable or field.  It runs no setter,
+and a read-only property is no obstacle, as for an owning field.
+
+A `for`-`in` loop variable may be `[Weak]` or `[Unretained]`: each step is
+the assignment `W := element`, so the loop variable owns no element either.
 
 A `[Weak]` or `[Unretained]` variable, field or static var cannot be
 passed as a `var` or `out` argument, and its address cannot be taken

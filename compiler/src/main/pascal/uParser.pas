@@ -53,10 +53,11 @@ type
     FAhead:      array of TToken;  { tokens beyond FLookahead2 (FIFO), filled on
                                      demand by PeekTok for unbounded lookahead }
     FUsedUnits:  TStringList; { unit names from every 'uses' clause, plus implicit
-                                'System'.  Consulted purely as a syntactic name list
-                                to recognise 'UnitName.Symbol' — no symbol lookup. }
+                                'System' and the module's own name.  Consulted
+                                purely as a syntactic name list to recognise
+                                'UnitName.Symbol' — no symbol lookup. }
     { Names declared in the scopes enclosing the current point: parameters,
-      variables and constants of the routines and blocks being parsed, the
+      variables, constants and types of the routines and blocks being parsed, the
       unit's or program's globals so far, and, inside a method, the members
       of its type.  A declared name shadows a unit of the same name, as in
       Delphi, so 'Name.Member' is then not unit-qualified
@@ -186,6 +187,10 @@ type
     function  NegatedIntLiteral(const S: string): Int64;
     { The integer literal S, negated when ANegative }
     function  SignedIntLiteral(const S: string; ANegative: Boolean): Int64;
+    { The 64 bits of the integer literal S, an operand of a constant: as
+      SignedIntLiteral, but a literal above High(Int64) gives its bit
+      pattern, as it does for a scalar constant. }
+    function  ConstLiteralBits(const S: string; ANegative: Boolean): Int64;
     function  TryParseConstIntTypecast(out AValue: Int64): Boolean;
     function  IsConstExprOp(AKind: TTokenKind): Boolean;
     function  ConstRhsStartsIntExpr: Boolean;
@@ -602,6 +607,8 @@ begin
         Self.DeclareNames(TFieldDecl(RD.Fields.Items[I]).Names);
       for I := 0 to RD.Methods.Count - 1 do
         Self.DeclareName(TMethodDecl(RD.Methods.Items[I]).Name);
+      for I := 0 to RD.ConstDecls.Count - 1 do
+        Self.DeclareName(TConstDecl(RD.ConstDecls.Items[I]).Name);
     end;
     Depth := Depth + 1;
   end;
@@ -1264,6 +1271,9 @@ begin
         [FCurrent.Line, FCurrent.Col, FLexer.Filename]));
     Result.Name := FCurrent.Value;
     Advance();
+    { The program's own name qualifies its own declarations (P.Total), as a
+      used unit's name qualifies that unit's (ADR-0117). }
+    FUsedUnits.Add(Result.Name);
 
     Expect(tkSemicolon);
 
@@ -1825,11 +1835,14 @@ begin
     end;
     Expect(tkSemicolon);
     AList.Add(TD);
+    Self.DeclareName(TD.Name);
     if (TD.Def is TClassTypeDef) or (TD.Def is TRecordTypeDef) then
       FTypeDefs.AddObject(TD.Name, TD.Def)
     else if (TD.Def is TGenericTypeDef) and
             (TGenericTypeDef(TD.Def).ClassDef <> nil) then
-      FTypeDefs.AddObject(TD.Name, TGenericTypeDef(TD.Def).ClassDef);
+      FTypeDefs.AddObject(TD.Name, TGenericTypeDef(TD.Def).ClassDef)
+    else if TD.Def is TGenericRecordDef then
+      FTypeDefs.AddObject(TD.Name, TGenericRecordDef(TD.Def).RecordDef);
   except
     TD.Free();
     raise;
@@ -1894,10 +1907,10 @@ begin
     raise EParseError.Create(Format(
       'Expected integer literal inside ''%s(...)'' const cast at line %d col %d in %s',
       [TypeName, FCurrent.Line, FCurrent.Col, FLexer.Filename]));
-  Raw := Self.SignedIntLiteral(FCurrent.Value, Negate);
+  Raw := Self.ConstLiteralBits(FCurrent.Value, Negate);
   Advance();
   Expect(tkRParen);
-  { No truncation needed for 64-bit targets — the literal already fits. }
+  { No truncation for 64-bit targets: the bits are the value. }
   if Width < 64 then
   begin
     Mask    := (Int64(1) shl Width) - 1;
@@ -2050,7 +2063,7 @@ begin
       end
       else if Check(tkIntLit) then
       begin
-        Raw := Self.SignedIntLiteral(FCurrent.Value, Sign < 0);
+        Raw := Self.ConstLiteralBits(FCurrent.Value, Sign < 0);
         Result.AddObject(IntToStr(Raw), nil);
         Advance();
       end
@@ -2493,6 +2506,21 @@ begin
     Exit(Self.NegatedIntLiteral(S));
   try
     Result := ParseIntLiteral(S);
+  except
+    on E: EConvertError do
+      raise EParseError.Create(Format('%s at line %d col %d in %s',
+        [E.Message, FCurrent.Line, FCurrent.Col, FLexer.Filename]));
+  end;
+end;
+
+function TParser.ConstLiteralBits(const S: string; ANegative: Boolean): Int64;
+var
+  IsU: Boolean;
+begin
+  if ANegative then
+    Exit(Self.NegatedIntLiteral(S));
+  try
+    ParseIntOrUInt64Literal(S, Result, IsU);
   except
     on E: EConvertError do
       raise EParseError.Create(Format('%s at line %d col %d in %s',
@@ -6357,6 +6385,7 @@ var
   Name1: string;
   H:     TExceptHandlerClause;
   Stmt:  TASTStmt;
+  Mark:  Int;
 begin
   { consume 'on' }
   Expect(tkIdent);  { value is 'on' — caller already checked }
@@ -6388,6 +6417,10 @@ begin
     end;
     Expect(tkDo);
     H.Body := TCompoundStmt.Create();
+    { the handler variable is a local of the handler body }
+    Mark := FScopeNames.Count;
+    if H.VarName <> '' then
+      Self.DeclareName(H.VarName);
     { Handler body is a single statement (Delphi/FPC standard) }
     if Check(tkBegin) then
     begin
@@ -6402,6 +6435,7 @@ begin
       if Stmt <> nil then
         H.Body.Stmts.Add(Stmt);
     end;
+    Self.PopScopeNames(Mark);
     Result := H;
   except
     H.Free();
@@ -6809,6 +6843,10 @@ begin
       Result.Name := Result.Name + '.' + FCurrent.Value;
       Advance();
     end;
+    { The unit's own name qualifies its own declarations (u1.F, A.B.C.Twice):
+      the only way for a method to reach a unit routine that one of its
+      class's members shadows (ADR-0117). }
+    FUsedUnits.Add(Result.Name);
     Expect(tkSemicolon);
 
     { Interface section }

@@ -114,6 +114,11 @@ type
       ReleaseUnusedSelfCaptures checks them once their bodies are analysed }
     FSelfEnvThunks:       TObjectList;
     FSelfEnvEncls:        TObjectList;
+    { Thread closures (WarnThreadClosure): the lower-case names of classes a
+      constructor of which sets FreeOnTerminate := True; and each local
+      assigned Self in a method body, the method in Objects (non-owning). }
+    FFreeOnTerminateOwners: TStringList;
+    FSelfAliases:         TStringList;
     FPendingAnonDecls:    TObjectList;   { non-owning — lifted anonymous-method
                                            thunks awaiting registration + body
                                            analysis; drained in module scope by
@@ -230,6 +235,8 @@ type
     FWarnings:             TStringList;  { non-fatal diagnostics collected during analysis; each is
                                            also written to StdErr as it is raised (see SemanticWarning) }
     FCurrentLocalBlock:    TBlock;       { block currently being stmt-analysed; for-in injects synthetic TVarDecl here }
+    { analysing the 'X := nil' an X.Free() stands for (AnalyseSlotClear) }
+    FClearingSlot:         Boolean;
     FForInCounter:         Int;      { counter for generating unique __forin_N variable names }
     FArrayConstCounter:    Int;      { counter for generating unique array-const data labels }
     FAnonEnumCounter:      Int;      { counter for unique anonymous-enum type names (inline 'set of (a,b,c)') }
@@ -776,6 +783,16 @@ type
       takes another path (a class enumerator, an array, a string, a set). }
     function LowerForInEnumerator(AStmt: TForInStmt; ACollType: TTypeDesc;
       AColl: TASTExpr): Boolean;
+    { for X in C with X a [Weak] or [Unretained] variable: the loop's own
+      store hands each element's reference to its variable, which X cannot
+      hold, so the loop steps a hidden owning variable H and its body becomes
+      begin X := H; H := nil; Body end.  The store into X is then the
+      ordinary assignment, which each attribute, scope and capture has.
+      HoldForInElement names H as the loop's variable and returns X's name,
+      or '' for any other X; StoreHeldForInElement, called once the loop is
+      analysed, adds the two statements to the body. }
+    function HoldForInElement(AStmt: TForInStmt): string;
+    procedure StoreHeldForInElement(AStmt: TForInStmt; const AVar: string);
     procedure AnalyseStmt(AStmt: TASTStmt);
     procedure AnalyseStmtCore(AStmt: TASTStmt);
     { Generic-instance availability (see FUnavailCallers).  NoteRoutineUse
@@ -938,25 +955,47 @@ type
       ATarget: TTypeDesc);
     { Rebind ASlot if it is a lowered TBinaryExpr; no-op otherwise. }
     procedure UnwrapLoweredOperator(var ASlot: TASTExpr);
+    { What receiver AName names, in the resolution order of a bare
+      identifier: a local or parameter, then a field of Self (AField, and the
+      result is nil), then a unit-level symbol.  With AUnit <> '' it is that
+      unit's own symbol, whatever shadows the bare name (ADR-0117). }
+    function  RecvVariable(const AUnit, AName: string;
+      out AField: TFieldInfo): TSymbol;
+    { The unanalysed Self.<AName> (or TFoo.<AName> for a static one) when
+      AName, written bare, is a property of the current method's type read
+      straight from a field or static var; nil for any other name. }
+    function  BareFieldProp(const AName: string; ALine, ACol: Int): TASTExpr;
     { A receiver or base written by name (W.M(), W.F, W.F := X) that names a
       [Weak] variable or a [Weak] field of Self, as an identifier expression
       for the receiver-expression path; nil for any other name.  A weak
       reference is read through _WeakLoad, which only the expression path
       does: the by-name paths load the slot plainly (BUG-20261219-weak-read-
       race). }
-    function  WeakRecvIdent(const AName: string; ALine, ACol: Int): TIdentExpr;
+    function  WeakRecvIdent(const AUnit, AName: string;
+      ALine, ACol: Int): TIdentExpr;
     { X.Free() where X is a [Weak] or [Unretained] variable, field or static
-      var, as the statement 'X := nil' (unanalysed), or nil for any other
-      receiver.  Such an X holds no reference: Free releasing one released
-      its owner's, destroying an object still in use
-      (BUG-20261219-weak-free-overrelease).  ARecv is the receiver as
-      written when it is an expression, cloned before its analysis, and
-      AObjExpr the analysed one; both nil for a receiver written by name
-      (ACall.ObjectName). }
+      var, as the statement 'X := nil' (unanalysed, but for a store to a
+      static var), or nil for any other receiver.  Such an X holds no
+      reference: Free releasing one released its owner's, destroying an
+      object still in use (BUG-20261219-weak-free-overrelease).  ARecv is
+      the receiver as written when it is an expression, cloned before its
+      analysis, and AObjExpr the analysed one; both nil for a receiver
+      written by name (ACall.ObjectName). }
     function  NonOwningFreeStmt(ACall: TMethodCallStmt; ARecv,
       AObjExpr: TASTExpr; const ARecvUnit: string): TASTStmt;
-    { The static var a TypeName.StaticVar access names, or nil. }
-    function  StaticVarOfAccess(AAccess: TFieldAccessExpr): TSymbol;
+    { Analyse NonOwningFreeStmt's statement.  It writes the slot the receiver
+      was read from, whose visibility the read has checked: a property's
+      private field may be cleared where the property may be read. }
+    procedure AnalyseSlotClear(AStmt: TASTStmt);
+    { Make AAssign the store to static var ASym. }
+    procedure TargetStaticVar(AAssign: TFieldAssignment; ASym: TSymbol);
+    { The operand of a class cast, TC(X) or X as TC (analysed), else nil. }
+    function  CastOperand(AExpr: TASTExpr): TASTExpr;
+    { ACall is Free() on a class cast of a variable, field or element, cast
+      any number of times: make that slot the receiver.  AWritten, a copy of
+      the receiver as written, becomes a copy of the slot as written. }
+    function  StripFreeCasts(ACall: TMethodCallStmt;
+      var AWritten: TASTExpr): Boolean;
     { AnalyseExprSlot for an element of an owned expression list (argument
       lists, array literals): the list slot cannot be passed as `var`. }
     function  AnalyseListSlot(AList: TObjectList; AIdx: Int): TTypeDesc;
@@ -1170,6 +1209,10 @@ type
     procedure ScaleIncDecPointerStep(ACall: TProcCall; APtrType: TTypeDesc);
     function  AnalyseNegExpr(ANeg: TNegExpr): TTypeDesc;
     function  AnalyseFieldAccess(AAccess: TFieldAccessExpr): TTypeDesc;
+    { ClassName / ClassType on a class-reference base (AAccess.Base already
+      analysed to a metaclass): flags the access and returns True, or False
+      for any other member name. }
+    function  ResolveClassRefIntrinsic(AAccess: TFieldAccessExpr): Boolean;
     function  AnalyseFieldSubscript(AAccess: TFieldAccessExpr;
       AFldType: TTypeDesc): TTypeDesc;
     function  LowerImplicitSelfProp(const APropName: string;
@@ -1290,6 +1333,11 @@ type
     { A frame whose literals all leave Self unused holds it unretained in
       their shared env, so the closures do not keep the object alive. }
     procedure ReleaseUnusedSelfCaptures();
+    function ThreadClassOf(AMethod: TMethodDecl): TRecordTypeDesc;
+    procedure NoteThreadAssignment(AAssign: TAssignment);
+    function ThreadFreesOnTerminate(AClass: TRecordTypeDesc): Boolean;
+    { A closure in a method of a TThread descendant that holds the thread. }
+    procedure WarnThreadClosure(AThunk, AEncl: TMethodDecl; AEnv: TRecordTypeDesc);
     procedure RecordAnonNestedRoutines(AThunk: TMethodDecl);
     procedure BindHandlersToHiddenVars(ATry: TTryExceptStmt);
     function  HandlerBodyReleasesVar(H: TExceptHandlerClause): Boolean;
@@ -1656,6 +1704,10 @@ type
       first, then the unit's interface as a fallback for symbols not yet
       harvested into the cache. }
     function ResolveQualified(const AUnit, AName: string): TSymbol;
+    { AName looked up with every routine scope hidden: the module-level
+      symbol a qualified reference can name, never a local, parameter or
+      nested routine that shares its name. }
+    function LookupModuleLevel(const AName: string): TSymbol;
 
     { Define a module-scope global (interface var) with cross-unit
       last-in-uses-wins semantics, mirroring AnalyseConstDecls.  On a
@@ -2279,6 +2331,8 @@ begin
   FPendingAnonDecls     := TObjectList.Create(False);
   FSelfEnvThunks        := TObjectList.Create(False);
   FSelfEnvEncls         := TObjectList.Create(False);
+  FFreeOnTerminateOwners := TStringList.Create();
+  FSelfAliases := TStringList.Create();
   FAnonNestedRoutines   := TObjectList.Create(True);
   FNestedRoutineAddrs   := TObjectList.Create(False);
   FAnonMethodCount      := 0;
@@ -2306,6 +2360,8 @@ begin
   FPendingAnonDecls.Free();
   FSelfEnvThunks.Free();
   FSelfEnvEncls.Free();
+  FFreeOnTerminateOwners.Free();
+  FSelfAliases.Free();
   FAnonNestedRoutines.Free();
   FNestedRoutineAddrs.Free();
   FPendingGenericRecordInstances.Free();
@@ -5644,13 +5700,29 @@ begin
        OwningUnit is treated as a match, a non-empty mismatch is rejected. }
   FTable.BypassUsesChain := True;
   try
-    Result := FTable.Lookup(AName);
+    Result := Self.LookupModuleLevel(AName);
   finally
     FTable.BypassUsesChain := False;
   end;
   if (Result <> nil) and (Result.OwningUnit <> '')
      and not SameText(Result.OwningUnit, AUnit) then
     Result := nil;
+end;
+
+function TSemanticAnalyser.LookupModuleLevel(const AName: string): TSymbol;
+var
+  SavedHideFrom, SavedHideTo: Int;
+begin
+  if FTable.ScopeDepth <= FModuleScopeDepth then
+    Exit(FTable.Lookup(AName));
+  SavedHideFrom := FTable.HideFrom;
+  SavedHideTo := FTable.HideTo;
+  FTable.HideScopes(FModuleScopeDepth, FTable.ScopeDepth);
+  try
+    Result := FTable.Lookup(AName);
+  finally
+    FTable.HideScopes(SavedHideFrom, SavedHideTo);
+  end;
 end;
 
 function TSemanticAnalyser.LookupViaUsesChain(const AName: string): TSymbol;
@@ -6029,6 +6101,8 @@ procedure TSemanticAnalyser.AssertMemberVisibleV(AVisibility: TMemberVisibility;
                                                  const AMemberName: string;
                                                  ALine, ACol: Int);
 begin
+  if FClearingSlot then
+    Exit;
   if not MemberVisibleTo(AVisibility, ADeclaringUnit, ADeclaringType,
                          FCurrentUnitName, FCurrentClass) then
     SemanticError(
@@ -14297,6 +14371,28 @@ begin
   Result := FA;
 end;
 
+function TSemanticAnalyser.ResolveClassRefIntrinsic(
+  AAccess: TFieldAccessExpr): Boolean;
+begin
+  { A class reference is the class's typeinfo pointer (what an instance's
+    vtable[0] holds), so ClassName is the name at typeinfo+16 and ClassType
+    the reference itself.  Codegen tells this receiver from an instance by
+    the base's metaclass type. }
+  Result := True;
+  if SameText(AAccess.FieldName, 'ClassName') then
+  begin
+    AAccess.IsClassNameAccess := True;
+    AAccess.ResolvedType := FTable.TypeString;
+  end
+  else if SameText(AAccess.FieldName, 'ClassType') then
+  begin
+    AAccess.IsClassTypeAccess := True;
+    AAccess.ResolvedType := FTable.TypePointer;
+  end
+  else
+    Result := False;
+end;
+
 function TSemanticAnalyser.SelfMemberAccess(const AName: string;
   ALine, ACol: Int): TASTExpr;
 var
@@ -14471,6 +14567,17 @@ begin
   Result := Call;
 end;
 
+procedure TSemanticAnalyser.TargetStaticVar(AAssign: TFieldAssignment;
+  ASym: TSymbol);
+begin
+  AAssign.IsClassVarWrite := True;
+  AAssign.ClassVarEmitName := ASym.GlobalEmitName;
+  AAssign.ClassVarLhsType := ASym.TypeDesc;
+  AAssign.ClassVarIsWeak := ASym.IsWeak;
+  AAssign.ClassVarIsUnretained := ASym.IsUnretained;
+  AAssign.IsGlobal := True;
+end;
+
 { TFoo.SP := V / TFoo.SP[I] := V for a static property SP of TFoo: the
   static setter call, the index and value analysed against the property's
   types.  A field-backed SP is the store to its static var, through the
@@ -14494,13 +14601,8 @@ begin
     if AAssign.PropIndexExpr <> nil then
       SemanticError(Format('Property ''%s'' is not indexed', [AProp.Name]),
         AAssign.Line, AAssign.Col);
-    AAssign.FieldName        := AProp.WriteField;
-    AAssign.IsClassVarWrite  := True;
-    AAssign.ClassVarEmitName := Sym.GlobalEmitName;
-    AAssign.ClassVarLhsType  := Sym.TypeDesc;
-    AAssign.ClassVarIsWeak := Sym.IsWeak;
-    AAssign.ClassVarIsUnretained := Sym.IsUnretained;
-    AAssign.IsGlobal         := True;
+    AAssign.FieldName := AProp.WriteField;
+    Self.TargetStaticVar(AAssign, Sym);
     InferArrowFromTarget(AAssign.Expr, Sym.TypeDesc);
     ResolveDiamond(AAssign.Expr, Sym.TypeDesc);
     ValType := Self.AnalyseExprHinted(AAssign.Expr, Sym.TypeDesc);
@@ -14956,7 +15058,46 @@ begin
   Bin.Free();
 end;
 
-function TSemanticAnalyser.WeakRecvIdent(const AName: string;
+function TSemanticAnalyser.RecvVariable(const AUnit, AName: string;
+  out AField: TFieldInfo): TSymbol;
+begin
+  AField := nil;
+  if AUnit <> '' then
+    Exit(ResolveQualified(AUnit, AName));
+  Result := FTable.Lookup(AName);
+  if not Self.SelfMemberShadows(Result) then
+    Exit;
+  AField := FCurrentClass.FindField(AName);
+  if AField <> nil then
+    Result := nil;
+end;
+
+function TSemanticAnalyser.BareFieldProp(const AName: string;
+  ALine, ACol: Int): TASTExpr;
+var
+  Sym: TSymbol;
+  FldInfo: TFieldInfo;
+  Prop: TPropertyInfo;
+begin
+  Result := nil;
+  if (AName = '') or (BareMemberOwner() = nil) then
+    Exit;
+  Sym := Self.RecvVariable('', AName, FldInfo);
+  { a static method has no FCurrentClass, and there a unit-level symbol wins,
+    as for a bare read }
+  if (FldInfo <> nil) or
+     ((Sym <> nil) and not Self.SelfMemberShadows(Sym)) then
+    Exit;
+  Prop := BareMemberOwner().FindProperty(AName);
+  if (Prop = nil) or (Prop.IndexParamName <> '') or (Prop.ReadField = '') or
+     (not Prop.IsStatic and (FCurrentClass = nil)) then
+    Exit;
+  Result := Self.SelfMemberAccess(AName, ALine, ACol);
+  if Prop.IsStatic then
+    TFieldAccessExpr(Result).RecordName := BareMemberOwner().Name;
+end;
+
+function TSemanticAnalyser.WeakRecvIdent(const AUnit, AName: string;
   ALine, ACol: Int): TIdentExpr;
 var
   Sym: TSymbol;
@@ -14966,50 +15107,19 @@ begin
   Result := nil;
   if (AName = '') or (StrPos('.', AName) >= 0) then
     Exit;
-  { the resolution order of a bare identifier: a local or parameter, then a
-    field of Self, then a unit-level symbol }
   IsWeak := False;
-  Sym := FTable.Lookup(AName);
-  if (FCurrentClass <> nil) and
-     ((Sym = nil) or Sym.IsGlobal or
-      not (Sym.Kind in [skVariable, skParameter, skVarParameter])) then
-  begin
-    FldInfo := FCurrentClass.FindField(AName);
-    if FldInfo <> nil then
-    begin
-      IsWeak := FldInfo.IsWeak;
-      Sym := nil;
-    end;
-  end;
+  Sym := Self.RecvVariable(AUnit, AName, FldInfo);
+  if FldInfo <> nil then
+    IsWeak := FldInfo.IsWeak;
   if (Sym <> nil) and (Sym.Kind = skVariable) then
     IsWeak := Sym.IsWeak;
   if not IsWeak then
     Exit;
   Result := TIdentExpr.Create();
   Result.Name := AName;
+  Result.QualifierUnit := AUnit;
   Result.Line := ALine;
   Result.Col := ACol;
-end;
-
-function TSemanticAnalyser.StaticVarOfAccess(AAccess: TFieldAccessExpr): TSymbol;
-var
-  TypeName: string;
-  TypeSym: TSymbol;
-begin
-  Result := nil;
-  if not AAccess.IsClassVarRead then
-    Exit;
-  TypeName := AAccess.RecordName;
-  if AAccess.Base is TIdentExpr then
-    TypeName := TIdentExpr(AAccess.Base).Name;
-  TypeSym := FTable.Lookup(TypeName);
-  if (TypeSym = nil) or (TypeSym.Kind <> skType) or
-     not (TypeSym.TypeDesc is TRecordTypeDesc) then
-    Exit;
-  Result := Self.InheritedMember(TRecordTypeDesc(TypeSym.TypeDesc),
-    AAccess.FieldName);
-  if (Result <> nil) and not Result.IsClassVar then
-    Result := nil;
 end;
 
 function TSemanticAnalyser.NonOwningFreeStmt(ACall: TMethodCallStmt; ARecv,
@@ -15017,6 +15127,7 @@ function TSemanticAnalyser.NonOwningFreeStmt(ACall: TMethodCallStmt; ARecv,
 var
   Sym: TSymbol;
   FldInfo: TFieldInfo;
+  StaticVar: TSymbol;
   RecvType: TTypeDesc;
   NonOwning: Boolean;
   Asg: TAssignment;
@@ -15029,24 +15140,19 @@ begin
     Exit;
   NonOwning := False;
   RecvType := nil;
+  StaticVar := nil;
   if ARecv = nil then
   begin
     { by name: the resolution order of a bare identifier -- a local or
       parameter, then a field of Self, then a unit-level symbol }
     if (ACall.ObjectName = '') or (StrPos('.', ACall.ObjectName) >= 0) then
       Exit;
-    Sym := FTable.Lookup(ACall.ObjectName);
-    if (FCurrentClass <> nil) and
-       ((Sym = nil) or Sym.IsGlobal or
-        not (Sym.Kind in [skVariable, skParameter, skVarParameter])) then
+    Sym := Self.RecvVariable(ARecvUnit, ACall.ObjectName, FldInfo);
+    if FldInfo <> nil then
     begin
-      FldInfo := FCurrentClass.FindField(ACall.ObjectName);
-      if FldInfo <> nil then
-      begin
-        NonOwning := FldInfo.IsWeak or FldInfo.IsUnretained;
-        RecvType := FldInfo.TypeDesc;
-        Sym := nil;
-      end;
+      NonOwning := FldInfo.IsWeak or FldInfo.IsUnretained;
+      RecvType := FldInfo.TypeDesc;
+      Sym := nil;
     end;
     if (Sym <> nil) and (Sym.Kind = skVariable) then
     begin
@@ -15063,7 +15169,8 @@ begin
     RecvType := FA.ResolvedType;
     if FA.IsClassVarRead then
     begin
-      Sym := Self.StaticVarOfAccess(FA);
+      Sym := FA.ClassVarSym;
+      StaticVar := Sym;
       NonOwning := (Sym <> nil) and (Sym.IsWeak or Sym.IsUnretained);
     end
     else
@@ -15080,6 +15187,20 @@ begin
   Nil0 := TNilLiteral.Create();
   Nil0.Line := ACall.Line;
   Nil0.Col := ACall.Col;
+  if StaticVar <> nil then
+  begin
+    { the store to the static var itself, already analysed: a lookup by name
+      could find another unit's same-named type }
+    FAsg := TFieldAssignment.Create();
+    FAsg.Line := ACall.Line;
+    FAsg.Col := ACall.Col;
+    FAsg.RecordName := StaticVar.OwnerTypeName;
+    FAsg.FieldName := StaticVar.Name;
+    FAsg.Expr := Nil0;
+    Self.AnalyseExprSlot(FAsg.Expr);
+    Self.TargetStaticVar(FAsg, StaticVar);
+    Exit(FAsg);
+  end;
   if ARecv = nil then
   begin
     Asg := TAssignment.Create();
@@ -15096,10 +15217,10 @@ begin
   FAsg.Col := ACall.Col;
   FAsg.MemberLine := FA.MemberLine;
   FAsg.MemberCol := FA.MemberCol;
-  FAsg.FieldName := FA.FieldName;
-  if TFieldAccessExpr(AObjExpr).IsClassVarRead and (FA.Base is TIdentExpr) then
-    FAsg.RecordName := TIdentExpr(FA.Base).Name
-  else if FA.Base <> nil then
+  { the slot itself: through a property, the field it reads -- a read-only
+    property has no write, and Free runs no setter }
+  FAsg.FieldName := TFieldAccessExpr(AObjExpr).FieldInfo.Name;
+  if FA.Base <> nil then
   begin
     FAsg.ObjExpr := FA.Base;
     FA.Base := nil;
@@ -15108,6 +15229,97 @@ begin
     FAsg.RecordName := FA.RecordName;
   FAsg.Expr := Nil0;
   Result := FAsg;
+end;
+
+function TSemanticAnalyser.CastOperand(AExpr: TASTExpr): TASTExpr;
+var
+  Sym: TSymbol;
+begin
+  Result := nil;
+  if (AExpr = nil) or (AExpr.ResolvedType = nil) or
+     (AExpr.ResolvedType.Kind <> tyClass) then
+    Exit;
+  if AExpr is TAsExpr then
+    Result := TAsExpr(AExpr).Obj
+  else if (AExpr is TFuncCallExpr) and
+          (TFuncCallExpr(AExpr).ResolvedDecl = nil) and
+          not TFuncCallExpr(AExpr).IsIndirectCall and
+          (TFuncCallExpr(AExpr).Args.Count = 1) then
+  begin
+    Sym := FTable.Lookup(TFuncCallExpr(AExpr).Name);
+    if (Sym <> nil) and (Sym.Kind = skType) then
+      Result := TASTExpr(TFuncCallExpr(AExpr).Args.Items[0]);
+  end;
+  if (Result <> nil) and ((Result.ResolvedType = nil) or
+     (Result.ResolvedType.Kind <> tyClass)) then
+    Result := nil;
+end;
+
+function TSemanticAnalyser.StripFreeCasts(ACall: TMethodCallStmt;
+  var AWritten: TASTExpr): Boolean;
+var
+  Core, Inner, Written: TASTExpr;
+begin
+  Result := False;
+  if Self.CastOperand(ACall.ObjExpr) = nil then
+    Exit;
+  { a class's own Free method is an ordinary call }
+  if FindMethodDecl(TRecordTypeDesc(ACall.ObjExpr.ResolvedType), 'Free') <>
+     nil then
+    Exit;
+  Core := ACall.ObjExpr;
+  Inner := Self.CastOperand(Core);
+  while Inner <> nil do
+  begin
+    Core := Inner;
+    Inner := Self.CastOperand(Core);
+  end;
+  { only a slot can be cleared; a call's result has none }
+  if not ((Core is TIdentExpr) or (Core is TFieldAccessExpr) or
+          (Core is TStringSubscriptExpr)) then
+    Exit;
+  Core := ACall.ObjExpr;
+  Written := AWritten;
+  Inner := Self.CastOperand(Core);
+  while Inner <> nil do
+  begin
+    if Core is TAsExpr then
+    begin
+      { Free releases X whatever its class, so the as check could only raise;
+        a downcast that might fail is warned about, as the check is not
+        performed }
+      if not IsSubtypeOf(Inner.ResolvedType, Core.ResolvedType) then
+        SemanticWarning(Format(
+          'Free() through ''as %s'' skips the as check: Free releases ' +
+          'the operand whatever its class', [Core.ResolvedType.Name]),
+          ACall.Line, ACall.Col);
+      TAsExpr(Core).Obj := nil;
+      Written := TAsExpr(Written).Obj;
+    end
+    else
+    begin
+      TFuncCallExpr(Core).Args.Extract(Inner);
+      Written := TASTExpr(TFuncCallExpr(Written).Args.Items[0]);
+    end;
+    Core := Inner;
+    Inner := Self.CastOperand(Core);
+  end;
+  ACall.ObjExpr := Core;
+  AWritten := CloneExpr(Written);
+  Result := True;
+end;
+
+procedure TSemanticAnalyser.AnalyseSlotClear(AStmt: TASTStmt);
+var
+  Saved: Boolean;
+begin
+  Saved := FClearingSlot;
+  FClearingSlot := True;
+  try
+    Self.AnalyseStmt(AStmt);
+  finally
+    FClearingSlot := Saved;
+  end;
 end;
 
 function TSemanticAnalyser.AnalyseExprSlot(var ASlot: TASTExpr): TTypeDesc;
@@ -17552,6 +17764,76 @@ begin
   Result := True;
 end;
 
+function TSemanticAnalyser.HoldForInElement(AStmt: TForInStmt): string;
+var
+  VarSym, Sym: TSymbol;
+  Decl: TVarDecl;
+begin
+  Result := '';
+  VarSym := FTable.Lookup(AStmt.VarName);
+  if (VarSym = nil) or (VarSym.Kind <> skVariable) or
+     not (VarSym.IsWeak or VarSym.IsUnretained) or
+     (VarSym.TypeDesc = nil) or
+     not (VarSym.TypeDesc.Kind in [tyClass, tyInterface]) then
+    Exit;
+  if FCurrentLocalBlock = nil then
+    SemanticError('for-in with a [Weak] or [Unretained] loop variable is ' +
+      'not supported here', AStmt.Line, AStmt.Col);
+  { a global at program level, as LowerForInEnumerator's enumerator is }
+  Decl := TVarDecl.Create();
+  Decl.Line := AStmt.Line;
+  Decl.Col := AStmt.Col;
+  Decl.Names.Add('__forin_' + IntToStr(FForInCounter));
+  Inc(FForInCounter);
+  Decl.TypeName := VarSym.TypeDesc.Name;
+  Decl.ResolvedType := VarSym.TypeDesc;
+  Decl.IsGlobal := FScopeDepth = 1;
+  FCurrentLocalBlock.Decls.Add(Decl);
+  Sym := TSymbol.Create(Decl.Names.Strings[0], skVariable, VarSym.TypeDesc);
+  Sym.IsGlobal := Decl.IsGlobal;
+  if not FTable.Define(Sym) then
+    Sym.Free();
+  Result := VarSym.Name;
+  AStmt.VarName := Decl.Names.Strings[0];
+end;
+
+procedure TSemanticAnalyser.StoreHeldForInElement(AStmt: TForInStmt;
+  const AVar: string);
+var
+  Store, Drop: TAssignment;
+  Held: TIdentExpr;
+  NilLit: TNilLiteral;
+  Body: TCompoundStmt;
+begin
+  Held := TIdentExpr.Create();
+  Held.Line := AStmt.Line;
+  Held.Col := AStmt.Col;
+  Held.Name := AStmt.VarName;
+  Store := TAssignment.Create();
+  Store.Line := AStmt.Line;
+  Store.Col := AStmt.Col;
+  Store.Name := AVar;
+  Store.Expr := Held;
+  NilLit := TNilLiteral.Create();
+  NilLit.Line := AStmt.Line;
+  NilLit.Col := AStmt.Col;
+  Drop := TAssignment.Create();
+  Drop.Line := AStmt.Line;
+  Drop.Col := AStmt.Col;
+  Drop.Name := AStmt.VarName;
+  Drop.Expr := NilLit;
+  Body := TCompoundStmt.Create();
+  Body.Line := AStmt.Line;
+  Body.Col := AStmt.Col;
+  Body.Stmts.Add(Store);
+  Body.Stmts.Add(Drop);
+  if AStmt.Body <> nil then
+    Body.Stmts.Add(AStmt.Body);
+  AStmt.Body := Body;
+  Self.AnalyseStmt(Store);
+  Self.AnalyseStmt(Drop);
+end;
+
 procedure TSemanticAnalyser.AnalyseStmt(AStmt: TASTStmt);
 var
   SavedLine, SavedCol, SavedDepth: Int;
@@ -17690,6 +17972,9 @@ var
   SavedBlockSite: TObject;
   ForS:   TForStmt;
   ForInS: TForInStmt;
+  UserBody: TASTStmt;
+  UserVar: string;
+  Lowered: Boolean;
   CollClone: TASTExpr;
   WS:     TWhileStmt;
   RS:     TRepeatStmt;
@@ -17796,7 +18081,12 @@ begin
       SemanticError('for-in collection has unknown type',
         ForInS.Line, ForInS.Col);
 
-    if Self.LowerForInEnumerator(ForInS, CollType, CollClone) then
+    UserBody := ForInS.Body;
+    UserVar := '';
+    Lowered := Self.LowerForInEnumerator(ForInS, CollType, CollClone);
+    if not Lowered then
+      UserVar := Self.HoldForInElement(ForInS);
+    if Lowered then
       { record / interface enumerator: lowered and analysed, body included }
     else if CollType.Kind = tyStaticArray then
     begin
@@ -18158,14 +18448,18 @@ begin
 
     if ForInS.Lowered = nil then
     begin
-      LoopMark := Self.LoopEnter(ForInS.VarName);
+      if UserVar <> '' then
+        Self.StoreHeldForInElement(ForInS, UserVar)
+      else
+        UserVar := ForInS.VarName;
+      LoopMark := Self.LoopEnter(UserVar);
       { Track the loop variable so a write to it inside the body is diagnosed
         (BUG-001): the mutation goes to a per-iteration copy and is discarded.
         Nested for-in loops push/pop, so an inner loop's variable does not mask
         an outer one. }
-      FForInLoopVars.Add(ForInS.VarName);
+      FForInLoopVars.Add(UserVar);
       try
-        AnalyseStmt(ForInS.Body);
+        AnalyseStmt(UserBody);
       finally
         FForInLoopVars.Delete(FForInLoopVars.Count - 1);
         Self.LoopLeave(LoopMark);
@@ -18443,7 +18737,6 @@ var
   ObjType: TTypeDesc;
   FldInfo: TFieldInfo;
   RecvIdent: TIdentExpr;
-  RecvExpr: TASTExpr;
   VarSym: TSymbol;
   StaticCall: TIndirectFuncCallExpr;
   StaticCallee: TFieldAccessExpr;
@@ -18474,6 +18767,16 @@ begin
     ACall.ObjExpr.Free();
     ACall.ObjExpr := nil;
   end;
+  { Prop.Free(), Prop read straight from a field: as Self.Prop.Free(), whose
+    release also clears the field }
+  if (ACall.ObjExpr = nil) and (RecvUnit = '') and
+     SameText(ACall.Name, 'Free') and (ACall.Args.Count = 0) then
+  begin
+    ACall.ObjExpr := Self.BareFieldProp(ACall.ObjectName, ACall.Line,
+      ACall.Col);
+    if ACall.ObjExpr <> nil then
+      ACall.ObjectName := '';
+  end;
   { W.Free() on a [Weak] or [Unretained] W: W holds no reference, so Free
     only clears it, as W := nil }
   if ACall.ObjExpr = nil then
@@ -18482,7 +18785,7 @@ begin
     if FreeStmt <> nil then
     begin
       ACall.LoweredCall := FreeStmt;
-      Self.AnalyseStmt(FreeStmt);
+      Self.AnalyseSlotClear(FreeStmt);
       Exit;
     end;
   end;
@@ -18491,100 +18794,55 @@ begin
   if (ACall.ObjExpr = nil) and (ACall.ObjectName <> '') and
      not SameText(ACall.Name, 'Free') then
   begin
-    ACall.ObjExpr := Self.WeakRecvIdent(ACall.ObjectName, ACall.Line,
-      ACall.Col);
+    ACall.ObjExpr := Self.WeakRecvIdent(RecvUnit, ACall.ObjectName,
+      ACall.Line, ACall.Col);
     if ACall.ObjExpr <> nil then
       ACall.ObjectName := '';
   end;
   { Call on a receiver expression: AProg.UsedUnits.Add(UName) }
   if ACall.ObjExpr <> nil then
   begin
-    { X.F.Free() on a [Weak] or [Unretained] field or static var: as
-      X.F := nil, built from the receiver as written }
+    { a copy of the receiver as written, for the two Free forms below }
     FreeRecv := nil;
     if SameText(ACall.Name, 'Free') and (ACall.Args.Count = 0) and
-       (ACall.ObjExpr is TFieldAccessExpr) then
+       ((ACall.ObjExpr is TFieldAccessExpr) or
+        (ACall.ObjExpr is TFuncCallExpr) or (ACall.ObjExpr is TAsExpr)) then
       FreeRecv := CloneExpr(ACall.ObjExpr);
     ObjType := Self.AnalyseExprSlot(ACall.ObjExpr);
     if FreeRecv <> nil then
     begin
+      { TC(X).Free() and (X as TC).Free(), at any depth, free X itself.  The
+        release must also nil X's slot, as X.Free() does -- releasing through
+        the cast left X dangling, aliasing the next same-size allocation, and
+        its later release freed that object's owner early.  So the receiver
+        becomes X: a variable takes the named-receiver path, a field or an
+        element keeps the receiver-expression path, whose Free arms nil the
+        slot. }
+      if Self.StripFreeCasts(ACall, FreeRecv) then
+      begin
+        if FreeRecv is TIdentExpr then
+        begin
+          { as written: the analysed name may be a storage symbol }
+          if TIdentExpr(FreeRecv).QualifierUnit <> '' then
+            ACall.ObjExpr := FreeRecv
+          else
+          begin
+            ACall.ObjExpr := nil;
+            ACall.ObjectName := TIdentExpr(FreeRecv).Name;
+          end;
+          Self.AnalyseMethodCall(ACall);
+          Exit;
+        end;
+        ObjType := ACall.ObjExpr.ResolvedType;
+      end;
+      { X.F.Free() on a [Weak] or [Unretained] field or static var: as
+        X.F := nil, built from the receiver as written }
       FreeStmt := Self.NonOwningFreeStmt(ACall, FreeRecv, ACall.ObjExpr, '');
-      FreeRecv.Free();
       if FreeStmt <> nil then
       begin
         ACall.LoweredCall := FreeStmt;
-        Self.AnalyseStmt(FreeStmt);
+        Self.AnalyseSlotClear(FreeStmt);
         Exit;
-      end;
-    end;
-    { TC(X).Free() frees X itself.  The release must also nil X's slot, as
-      X.Free() does -- releasing through the cast left X dangling, aliasing
-      the next same-size allocation, and its later release freed that
-      object's owner early.  Strip the class cast so the receiver is X: a
-      variable takes the named-receiver path, a field or an element keeps
-      the receiver-expression path, whose Free arms nil the slot. }
-    if SameText(ACall.Name, 'Free') and (ACall.Args.Count = 0) and
-       (ACall.ObjExpr is TFuncCallExpr) and
-       (TFuncCallExpr(ACall.ObjExpr).ResolvedDecl = nil) and
-       not TFuncCallExpr(ACall.ObjExpr).IsIndirectCall and
-       (TFuncCallExpr(ACall.ObjExpr).Args.Count = 1) and
-       (ObjType <> nil) and (ObjType.Kind = tyClass) and
-       (FindMethodDecl(TRecordTypeDesc(ObjType), 'Free') = nil) then
-    begin
-      ObjSym := FTable.Lookup(TFuncCallExpr(ACall.ObjExpr).Name);
-      RecvExpr := TASTExpr(TFuncCallExpr(ACall.ObjExpr).Args.Items[0]);
-      if (ObjSym <> nil) and (ObjSym.Kind = skType) and
-         (RecvExpr.ResolvedType <> nil) and
-         (RecvExpr.ResolvedType.Kind = tyClass) and
-         ((RecvExpr is TIdentExpr) or (RecvExpr is TFieldAccessExpr) or
-          (RecvExpr is TStringSubscriptExpr)) then
-      begin
-        TFuncCallExpr(ACall.ObjExpr).Args.Extract(RecvExpr);
-        ACall.ObjExpr.Free();
-        if RecvExpr is TIdentExpr then
-        begin
-          ACall.ObjExpr := nil;
-          ACall.ObjectName := TIdentExpr(RecvExpr).Name;
-          RecvExpr.Free();
-          Self.AnalyseMethodCall(ACall);
-          Exit;
-        end;
-        ACall.ObjExpr := RecvExpr;
-        ObjType := RecvExpr.ResolvedType;
-      end;
-    end;
-    { (X as TC).Free() frees X itself, for the same reason as TC(X).Free():
-      releasing through the cast's result left X dangling.  Free releases X
-      whatever its class, so the as check could only raise; a downcast that
-      might fail is warned about, as the check is not performed. }
-    if SameText(ACall.Name, 'Free') and (ACall.Args.Count = 0) and
-       (ACall.ObjExpr is TAsExpr) and
-       (ObjType <> nil) and (ObjType.Kind = tyClass) and
-       (FindMethodDecl(TRecordTypeDesc(ObjType), 'Free') = nil) then
-    begin
-      RecvExpr := TAsExpr(ACall.ObjExpr).Obj;
-      if (RecvExpr <> nil) and (RecvExpr.ResolvedType <> nil) and
-         (RecvExpr.ResolvedType.Kind = tyClass) and
-         ((RecvExpr is TIdentExpr) or (RecvExpr is TFieldAccessExpr) or
-          (RecvExpr is TStringSubscriptExpr)) then
-      begin
-        if not IsSubtypeOf(RecvExpr.ResolvedType, ObjType) then
-          SemanticWarning(Format(
-            'Free() through ''as %s'' skips the as check: Free releases ' +
-            'the operand whatever its class', [ObjType.Name]),
-            ACall.Line, ACall.Col);
-        TAsExpr(ACall.ObjExpr).Obj := nil;
-        ACall.ObjExpr.Free();
-        if RecvExpr is TIdentExpr then
-        begin
-          ACall.ObjExpr := nil;
-          ACall.ObjectName := TIdentExpr(RecvExpr).Name;
-          RecvExpr.Free();
-          Self.AnalyseMethodCall(ACall);
-          Exit;
-        end;
-        ACall.ObjExpr := RecvExpr;
-        ObjType := RecvExpr.ResolvedType;
       end;
     end;
     { Cls.Create(args); with Cls a class reference that is not a plain
@@ -19469,6 +19727,7 @@ begin
     inside it (a closure in V) is }
   ExitValue := FInExitValue;
   FInExitValue := False;
+  NoteThreadAssignment(AAssign);
   { 'Unit.Var := ...' resolves against that unit's own exports, as a
     qualified read does; a bare target goes through the uses chain. }
   if AAssign.QualifierUnit <> '' then
@@ -19507,10 +19766,24 @@ begin
     priority of the expression read path (see TIdentExpr handling): try the
     class field when there is no local/param match (VarSym=nil) OR when the
     only match found is not a local: a global variable, or a routine such
-    as the built-in Pos (SelfMemberShadows). }
-  if Self.SelfMemberShadows(VarSym) then
+    as the built-in Pos (SelfMemberShadows).  A unit-qualified target
+    names the unit's variable, whatever member shares its name. }
+  if (AAssign.QualifierUnit = '') and Self.SelfMemberShadows(VarSym) then
   begin
     FldInfo := FCurrentClass.FindField(AAssign.Name);
+    if FldInfo = nil then
+    begin
+      { Prop := V, Prop written straight to a field of Self: that field, even
+        when a local of the routine shares its name }
+      PropInfo := FCurrentClass.FindProperty(AAssign.Name);
+      if (PropInfo <> nil) and not PropInfo.IsStatic and
+         (PropInfo.IndexParamName = '') and (PropInfo.WriteField <> '') then
+      begin
+        FldInfo := FCurrentClass.FindField(PropInfo.WriteField);
+        if FldInfo <> nil then
+          AAssign.Name := FldInfo.Name;
+      end;
+    end;
     if FldInfo <> nil then
     begin
       AAssign.ImplicitSelfField := FldInfo;
@@ -19833,7 +20106,7 @@ begin
   FA := TFieldAccessExpr(AExpr);
   if FA.IsClassVarRead then
   begin
-    Sym := Self.StaticVarOfAccess(FA);
+    Sym := FA.ClassVarSym;
     if Sym = nil then
       Exit;
     if Sym.IsWeak then
@@ -20456,7 +20729,10 @@ begin
     end
     else
     begin
-      CheckTypesMatch(ParT, Slot.ResolvedType,
+      { a value check, as a direct call makes: a constant that fits adapts
+        to the parameter (100 for a UInt64), which a bare type match
+        rejected }
+      CheckValueMatches(ParT, Slot, Slot.ResolvedType,
         Format('argument %d of ''%s''', [I + 1, AName]), ALine, ACol);
       if GWarnNarrowing then
         Self.WarnIfNarrowing(ParT, Slot, ALine, ACol);
@@ -20718,12 +20994,18 @@ var
   ForInRoot: string;
   VarSym:   TSymbol;
   Qualified: Boolean;
+  RecvUnit: string;
 begin
+  { X.Free() on a static var, built as its store (NonOwningFreeStmt) }
+  if AAssign.IsClassVarWrite then
+    Exit;
   { Unit.V.F := X, Unit.TFoo.StaticVar := X }
+  RecvUnit := '';
   RecSym := Self.QualifiedRecvSym(AAssign.ObjExpr);
   Qualified := RecSym <> nil;
   if Qualified then
   begin
+    RecvUnit := TIdentExpr(AAssign.ObjExpr).QualifierUnit;
     AAssign.RecordName := RecSym.Name;
     AAssign.ObjExpr.Free();
     AAssign.ObjExpr := nil;
@@ -20731,8 +21013,8 @@ begin
   { W.F := X on a [Weak] W: the receiver is read through _WeakLoad }
   if (AAssign.ObjExpr = nil) and (AAssign.RecordName <> '') then
   begin
-    AAssign.ObjExpr := Self.WeakRecvIdent(AAssign.RecordName, AAssign.Line,
-      AAssign.Col);
+    AAssign.ObjExpr := Self.WeakRecvIdent(RecvUnit, AAssign.RecordName,
+      AAssign.Line, AAssign.Col);
     if AAssign.ObjExpr <> nil then
       AAssign.RecordName := '';
   end;
@@ -21007,12 +21289,7 @@ begin
       if TryAnalyseFieldElemWrite(AAssign, VarSym.TypeDesc) and
          not AAssign.IsElemWrite then
         Exit;
-      AAssign.IsClassVarWrite  := True;
-      AAssign.ClassVarEmitName := VarSym.GlobalEmitName;
-      AAssign.ClassVarLhsType  := VarSym.TypeDesc;
-      AAssign.ClassVarIsWeak := VarSym.IsWeak;
-      AAssign.ClassVarIsUnretained := VarSym.IsUnretained;
-      AAssign.IsGlobal         := True;
+      Self.TargetStaticVar(AAssign, VarSym);
       if AAssign.IsElemWrite then
         Exit;
       if (VarSym.TypeDesc.Kind = tySet) and (AAssign.Expr is TArrayLiteralExpr) then
@@ -23226,9 +23503,15 @@ begin
          CountOccurrences inside a class method to strutils's
          version, even when the enclosing class declared its own.
       3. Unit-level proc / function (program-level or uses-clause). }
-  Sym := FTable.Lookup(ACall.Name);
-  if ACall.QualifierUnit = '' then
+  { A unit-qualified call names a module-level routine: a local or
+    parameter of the same name is not a candidate. }
+  if ACall.QualifierUnit <> '' then
+    Sym := Self.LookupModuleLevel(ACall.Name)
+  else
+  begin
+    Sym := FTable.Lookup(ACall.Name);
     NoteNameXref(ACall.Line, ACall.Col, ACall.Name, Sym, True);
+  end;
   { Only a LOCAL variable/parameter shadows the implicit-Self method — a
     PROGRAM-LEVEL global of the same (case-insensitive) name must not: the
     class scope sits between locals and the unit scope (BUG-037; same rule
@@ -24430,9 +24713,15 @@ begin
   { Resolution order: see AnalyseProcCall for the matching pattern.
     Local vars/parameters win over implicit-Self method, which wins
     over unit-level. }
-  Sym := FTable.Lookup(AExpr.Name);
-  if AExpr.QualifierUnit = '' then
+  { A unit-qualified call names a module-level routine (as in
+    AnalyseProcCall). }
+  if AExpr.QualifierUnit <> '' then
+    Sym := Self.LookupModuleLevel(AExpr.Name)
+  else
+  begin
+    Sym := FTable.Lookup(AExpr.Name);
     NoteNameXref(AExpr.Line, AExpr.Col, AExpr.Name, Sym, True);
+  end;
   { A program-level global does not shadow an implicit-Self method — see
     the matching note in AnalyseProcCall (BUG-037). }
   { Inside a STATIC method FCurrentClass is unset (no Self), but the type's
@@ -25424,10 +25713,13 @@ begin
   { W.M() on a [Weak] W: the receiver is read through _WeakLoad }
   if (AExpr.ObjExpr = nil) and (AExpr.ObjectName <> '') then
   begin
-    AExpr.ObjExpr := Self.WeakRecvIdent(AExpr.ObjectName, AExpr.Line,
-      AExpr.Col);
+    AExpr.ObjExpr := Self.WeakRecvIdent(AExpr.QualifierUnit,
+      AExpr.ObjectName, AExpr.Line, AExpr.Col);
     if AExpr.ObjExpr <> nil then
+    begin
       AExpr.ObjectName := '';
+      AExpr.QualifierUnit := '';
+    end;
   end;
   { Call on an arbitrary expression (e.g. TCast(x).Method(y)) }
   if AExpr.ObjExpr <> nil then
@@ -25548,6 +25840,9 @@ begin
     end;
     ResolveDeferredArrowArgs(AExpr.Args, MDecl);
     AppendDefaultArgs(AExpr.Args, MDecl, AExpr.Name, AExpr.Line, AExpr.Col);
+    { The literal args take their formals' types, as on every other call
+      path: see the variable-receiver path below }
+    RetypeSetLiteralArgs(AExpr.Args, MDecl);
     ValidateMethodVarArgs(AExpr.Args, MDecl, AExpr.Name, AExpr.Line, AExpr.Col);
     AExpr.ResolvedClassType := RT;
     AExpr.ResolvedMethod    := MDecl;
@@ -26081,6 +26376,13 @@ begin
     begin
       InferArrowFromTarget(TASTExpr(AExpr.Args.Items[I]), Par.ResolvedType);
       ArgType := Self.AnalyseListSlot(AExpr.Args, I);
+      { A bracket literal takes its formal's type, as on every other call
+        path (RetypeSetLiteralArgs): an open-array literal of records is
+        built as a temporary dynamic array (OALitNeedsDynArray).  Left
+        untyped, the backends stored each record's address in the in-frame
+        element block, and the callee read the address as the record }
+      Self.RetypeBracketLiteralArg(TASTExpr(AExpr.Args.Items[I]),
+        Par.ResolvedType);
       if not Par.IsVarParam then
         Self.AdaptArrayConstArg(AExpr.Args, I, Par.ResolvedType);
       if IsArrayConstCopy(TASTExpr(AExpr.Args.Items[I])) then
@@ -26325,7 +26627,6 @@ begin
             TIdentExpr(AExpr).ImplicitFieldInfo := FldInfo;
             TIdentExpr(AExpr).IsWeakRef := FldInfo.IsWeak;
             TIdentExpr(AExpr).IsUnretainedRef := FldInfo.IsUnretained;
-        TIdentExpr(AExpr).IsUnretainedRef := FldInfo.IsUnretained;
             Result := FldInfo.TypeDesc;
             AExpr.ResolvedType := Result;
             Exit;
@@ -26716,6 +27017,7 @@ begin
     AAccess.IsClassVarRead   := True;
     AAccess.IsGlobal         := True;
     AAccess.ClassVarEmitName := Sym.GlobalEmitName;
+    AAccess.ClassVarSym := Sym;
     AAccess.IsWeakRef := Sym.IsWeak;
     AAccess.ResolvedType     := Sym.TypeDesc;
     Exit(Sym.TypeDesc);
@@ -26874,6 +27176,7 @@ var
   MDecl:    TMethodDecl;
   EnumOrd:  Int;
   Inner:    TFieldAccessExpr;
+  IE:       TIdentExpr;
 begin
   { Already lowered to a subscript of the property value (re-analysis of a
     node no slot helper has swapped out yet). }
@@ -26882,10 +27185,13 @@ begin
   { W.F on a [Weak] W: the base is read through _WeakLoad }
   if (AAccess.Base = nil) and (AAccess.RecordName <> '') then
   begin
-    AAccess.Base := Self.WeakRecvIdent(AAccess.RecordName, AAccess.Line,
-      AAccess.Col);
+    AAccess.Base := Self.WeakRecvIdent(AAccess.QualifierUnit,
+      AAccess.RecordName, AAccess.Line, AAccess.Col);
     if AAccess.Base <> nil then
+    begin
       AAccess.RecordName := '';
+      AAccess.QualifierUnit := '';
+    end;
   end;
   { Chained access: A.B.C — base is another expression whose type must be
     a record or class.  Leaf lookup uses Base.ResolvedType; RecordName path
@@ -26915,6 +27221,7 @@ begin
         AAccess.IsClassVarRead   := True;
         AAccess.IsGlobal         := True;
         AAccess.ClassVarEmitName := Sym.GlobalEmitName;
+        AAccess.ClassVarSym := Sym;
         AAccess.IsWeakRef := Sym.IsWeak;
         AAccess.ResolvedType     := Sym.TypeDesc;
         Exit(Sym.TypeDesc);
@@ -26945,6 +27252,11 @@ begin
         AAccess.ResolvedType      := MDecl.ResolvedReturnType;
         Exit(MDecl.ResolvedReturnType);
       end;
+      { ClassName / ClassType on a class reference -- a type name or a
+        metaclass value: read from the typeinfo the reference IS
+        (BUG-20261214-metaclass-classname) }
+      if Self.ResolveClassRefIntrinsic(AAccess) then
+        Exit(AAccess.ResolvedType);
       { TFoo.Method without () names a routine: say so, as for an instance
         method, rather than sending the reader looking for a typo
         (BUG-20261128-static-noparen-diagnostic) }
@@ -27154,9 +27466,11 @@ begin
       FldInfo := FCurrentClass.FindField(AAccess.RecordName);
       { FI.Sides, FI an interface field: the chained form with FI as its
         base, whose interface arm reads the property (and rejects a bare
-        method) -- this arm knows only record and class fields }
+        method) -- this arm knows only record and class fields.  FCls.ClassName,
+        FCls a class-reference field, likewise: the chained form's metaclass
+        arm reads it (BUG-20261214-metaclass-classname) }
       if (FldInfo <> nil) and (FldInfo.TypeDesc <> nil) and
-         (FldInfo.TypeDesc.Kind = tyInterface) then
+         (FldInfo.TypeDesc.Kind in [tyInterface, tyMetaClass]) then
       begin
         AAccess.Base := TIdentExpr.Create();
         AAccess.Base.Line := AAccess.Line;
@@ -27273,6 +27587,33 @@ begin
       AAccess.Line, AAccess.Col);
   end;
 
+  { ClassName / ClassType on a class type name (TFoo.ClassName) or a
+    metaclass variable (C.ClassName): re-analysed as the chained access on
+    the class-reference expression, which reads the typeinfo it holds -- the
+    static class for a type name, the dynamic one for a variable
+    (BUG-20261214-metaclass-classname).  A member const, static var or
+    static property of the name keeps precedence. }
+  if (SameText(AAccess.FieldName, 'ClassName') or
+      SameText(AAccess.FieldName, 'ClassType')) and
+     (RecSym.TypeDesc <> nil) and
+     (((RecSym.Kind = skType) and (RecSym.TypeDesc.Kind = tyClass) and
+       (FTable.Lookup(AAccess.RecordName + '.' + AAccess.FieldName) = nil) and
+       (TRecordTypeDesc(RecSym.TypeDesc).FindProperty(AAccess.FieldName) = nil)) or
+      ((RecSym.Kind in [skVariable, skParameter, skVarParameter]) and
+       (RecSym.TypeDesc.Kind = tyMetaClass))) then
+  begin
+    IE := TIdentExpr.Create();
+    IE.Line := AAccess.Line;
+    IE.Col := AAccess.Col;
+    IE.Name := AAccess.RecordName;
+    { Unit.TFoo.ClassName keeps naming that unit's TFoo }
+    IE.QualifierUnit := AAccess.QualifierUnit;
+    AAccess.Base := IE;
+    AAccess.RecordName := '';
+    AAccess.QualifierUnit := '';
+    Exit(Self.AnalyseFieldAccess(AAccess));
+  end;
+
   AAccess.RecordName := StorageName(RecSym, AAccess.Line, AAccess.Col,
     AAccess.QualifierUnit <> '');
 
@@ -27370,6 +27711,7 @@ begin
         AAccess.IsClassVarRead := True;
         AAccess.IsGlobal       := True;
         AAccess.ClassVarEmitName := Sym.GlobalEmitName;
+        AAccess.ClassVarSym := Sym;
         AAccess.IsWeakRef := Sym.IsWeak;
         AAccess.ResolvedType   := Sym.TypeDesc;
         Exit(Sym.TypeDesc);
@@ -29818,6 +30160,112 @@ begin
   end;
 end;
 
+function TSemanticAnalyser.ThreadClassOf(AMethod: TMethodDecl): TRecordTypeDesc;
+var
+  T: TTypeDesc;
+  Walk: TRecordTypeDesc;
+begin
+  { The class of AMethod when it descends from TThread (Classes.TThread,
+    found by name: a unit's own class of that name is a thread by intent);
+    nil otherwise, and for TThread itself. }
+  Result := nil;
+  if (AMethod = nil) or AMethod.IsAnonThunk or (AMethod.OwnerTypeName = '') then
+    Exit;
+  T := FTable.FindType(AMethod.OwnerTypeName);
+  if not (T is TRecordTypeDesc) then
+    Exit;
+  Walk := TRecordTypeDesc(T).Parent;
+  while Walk <> nil do
+  begin
+    if SameText(Walk.Name, 'TThread') then
+      Exit(TRecordTypeDesc(T));
+    Walk := Walk.Parent;
+  end;
+end;
+
+function TSemanticAnalyser.ThreadFreesOnTerminate(AClass: TRecordTypeDesc): Boolean;
+var
+  Walk: TRecordTypeDesc;
+begin
+  { A constructor of the class, or of an ancestor below TThread, sets
+    FreeOnTerminate := True: the thread holds itself while Execute runs. }
+  Result := False;
+  Walk := AClass;
+  while (Walk <> nil) and not SameText(Walk.Name, 'TThread') do
+  begin
+    if FFreeOnTerminateOwners.IndexOf(LowerCase(Walk.Name)) >= 0 then
+      Exit(True);
+    Walk := Walk.Parent;
+  end;
+end;
+
+procedure TSemanticAnalyser.WarnThreadClosure(AThunk, AEncl: TMethodDecl; AEnv: TRecordTypeDesc);
+var
+  Cls: TRecordTypeDesc;
+  Fld: TFieldInfo;
+  Through: string;
+  I: Int;
+begin
+  { TThread takes no reference of its own while Execute runs (classes.pas):
+    an owner releasing the last reference runs the destructor, which
+    terminates and joins the thread.  A closure that holds the thread
+    either keeps it alive past that (the owner's release no longer stops
+    it), or, when it outlives the call -- posted to another thread, stored
+    -- takes a new reference to the instance being destroyed, which
+    dangles once the destructor finishes.  FreeOnTerminate is the
+    documented remedy, so this is a warning. }
+  Cls := ThreadClassOf(AEncl);
+  if (Cls = nil) or ThreadFreesOnTerminate(Cls) then
+    Exit;
+  Through := '';
+  Fld := AEnv.FindField('Self');
+  if (Fld <> nil) and not Fld.IsWeak and ThunkUsesSelf(AThunk, AEncl) then
+    Through := 'Self'
+  else if AThunk.EnvCaptured <> nil then
+    for I := 0 to FSelfAliases.Count - 1 do
+      if (FSelfAliases.Objects[I] = AEncl) and
+         (AThunk.EnvCaptured.IndexOf(FSelfAliases.Strings[I]) >= 0) then
+      begin
+        Through := '''' + FSelfAliases.Strings[I] + '''';
+        Break;
+      end;
+  if Through = '' then
+    Exit;
+  SemanticWarning(
+    Format('closure in thread class ''%s'' holds the thread (through %s): ' +
+      'a thread is stopped and joined when its owner lets go, and a ' +
+      'closure holding it keeps it running past that or, outliving ' +
+      'Execute, takes a reference to the instance being destroyed -- set ' +
+      'FreeOnTerminate := True in the constructor, so the thread holds ' +
+      'itself until Execute returns, or capture [Weak Self]',
+      [Cls.Name, Through]),
+    AThunk.Line, AThunk.Col);
+end;
+
+procedure TSemanticAnalyser.NoteThreadAssignment(AAssign: TAssignment);
+var
+  Sym: TSymbol;
+begin
+  { Facts WarnThreadClosure needs, noted before the target is resolved (a
+    property written straight to a field is renamed to the field). }
+  if (FCurrentMethodDecl = nil) or (AAssign.QualifierUnit <> '') or
+     not (AAssign.Expr is TIdentExpr) then
+    Exit;
+  if FCurrentMethodDecl.IsConstructor and (FCurrentMethodOwner <> nil) and
+     SameText(AAssign.Name, 'FreeOnTerminate') and
+     SameText(TIdentExpr(AAssign.Expr).Name, 'True') then
+  begin
+    if FFreeOnTerminateOwners.IndexOf(LowerCase(FCurrentMethodOwner.Name)) < 0 then
+      FFreeOnTerminateOwners.Add(LowerCase(FCurrentMethodOwner.Name));
+  end
+  else if SameText(TIdentExpr(AAssign.Expr).Name, 'Self') then
+  begin
+    Sym := FTable.Lookup(AAssign.Name);
+    if (Sym <> nil) and (Sym.Kind = skVariable) and not Sym.IsWeak then
+      FSelfAliases.AddObject(AAssign.Name, FCurrentMethodDecl);
+  end;
+end;
+
 procedure TSemanticAnalyser.ReleaseUnusedSelfCaptures();
 { A literal written in an instance method captures Self CONSERVATIVELY when
   it is lifted (bare member uses are only known once its body is analysed),
@@ -29851,6 +30299,7 @@ begin
         Envs.Add(Env);
       if (Used.IndexOf(Env) < 0) and ThunkUsesSelf(Thunk, Encl) then
         Used.Add(Env);
+      WarnThreadClosure(Thunk, Encl, Env);
     end;
     for K := 0 to Envs.Count - 1 do
     begin
@@ -29866,6 +30315,7 @@ begin
     Envs.Free();
     FSelfEnvThunks.Clear();
     FSelfEnvEncls.Clear();
+    FSelfAliases.Clear();
   end;
 end;
 
@@ -30322,6 +30772,7 @@ end;
 
 function TSemanticAnalyser.AnalyseAddrOfExpr(AExpr: TAddrOfExpr): TTypeDesc;
 var
+  FldInfo: TFieldInfo;
   InnerType: TTypeDesc;
   PT: TPointerTypeDesc;
   Sym, FSym: TSymbol;
@@ -30435,8 +30886,10 @@ begin
     { Determine base type from either RecordName or Base expression }
     if FldExpr.Base = nil then
     begin
-      { Simple form: @VarName.MethodName — look up VarName }
-      Sym := FTable.Lookup(FldExpr.RecordName);
+      { Simple form: @VarName.MethodName — look up VarName, which a field of
+        Self hides when it is a global, as in the call VarName.MethodName() }
+      Sym := Self.RecvVariable(FldExpr.QualifierUnit, FldExpr.RecordName,
+        FldInfo);
       { @W.M on a [Weak] W: the receiver is read through _WeakLoad, as for
         a call W.M(), not loaded plainly from the slot -- an explicit base
         expression, as for @Self.FObj.M }
@@ -30445,9 +30898,10 @@ begin
          (FindMethodDecl(TRecordTypeDesc(Sym.TypeDesc),
            FldExpr.FieldName) <> nil) then
       begin
-        FldExpr.Base := Self.WeakRecvIdent(FldExpr.RecordName, FldExpr.Line,
-          FldExpr.Col);
+        FldExpr.Base := Self.WeakRecvIdent(FldExpr.QualifierUnit,
+          FldExpr.RecordName, FldExpr.Line, FldExpr.Col);
         FldExpr.RecordName := '';
+        FldExpr.QualifierUnit := '';
         Sym := nil;
       end;
     end;
@@ -30461,17 +30915,18 @@ begin
         BaseType := nil;
       if BaseType <> nil then
       begin
-        FldExpr.RecordName := Sym.Name;  { normalise to declared casing }
+        { the declared casing, or the owner-prefixed symbol of a global named
+          through its unit or exported by several }
+        FldExpr.RecordName := StorageName(Sym, FldExpr.Line, FldExpr.Col,
+          FldExpr.QualifierUnit <> '');
         FldExpr.IsGlobal := Sym.IsGlobal;
         { a var or out parameter's slot holds the caller's variable address:
           the receiver is one load further }
         FldExpr.IsVarParam := RecvSlotHoldsAddress(Sym);
       end
-      else if (Sym = nil) and (FCurrentClass <> nil) and
-              (FCurrentClass.Kind = tyClass) and
-              (FCurrentClass.FindField(FldExpr.RecordName) <> nil) and
-              (FCurrentClass.FindField(FldExpr.RecordName).TypeDesc <> nil) and
-              (FCurrentClass.FindField(FldExpr.RecordName).TypeDesc.Kind = tyClass) then
+      else if (FldInfo <> nil) and (FCurrentClass.Kind = tyClass) and
+              (FldInfo.TypeDesc <> nil) and
+              (FldInfo.TypeDesc.Kind = tyClass) then
       begin
         { @FObj.M inside a method, FObj a field of Self: the receiver is that
           field's value -- an explicit base expression (the implicit-Self

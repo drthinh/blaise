@@ -40,7 +40,7 @@ type
   TBackend = TBackendKind;
 
 const
-  Version = '0.17.0-SNAPSHOT';
+  Version = '0.17.0';
   {$IFDEF WIN64_ONLY}
   CompilerName = 'Pascal (Windows x86-64, based on Blaise)';
   {$ELSE}

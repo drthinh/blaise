@@ -52,6 +52,34 @@ type
       never held: the owner's object was destroyed while in use and released
       again later (BUG-20261219-weak-free-overrelease). }
     procedure TestRun_FreeOnNonOwningReference_ClearsOnly;
+    { for W in C with W a [Weak] or [Unretained] variable -- a local, a
+      global, an interface, one captured by a nested routine, in a generic
+      method -- over an array, an open array and an enumerator: W names each
+      element and owns none.  The loop stored an owning reference: with a
+      [Weak] W it crashed, with an [Unretained] W the last element leaked. }
+    procedure TestRun_ForIn_NonOwningLoopVariable;
+    { Prop.Free() where Prop reads a [Weak] or [Unretained] field: the field
+      is cleared and the object stays with its owner, inside a method (the
+      object was destroyed) and through a read-only property ("has no
+      field"); a setter is not run, as for an owning field. }
+    procedure TestRun_FreeThroughNonOwningProperty_ClearsOnly;
+    { Free through a cast, TC(X) or X as TC, nested to any depth, clears X
+      and releases only what X owns: `as` and nested casts of a [Weak] or
+      [Unretained] slot destroyed the owner's object, and a nested cast of
+      an owning one left it dangling. }
+    procedure TestRun_FreeThroughCasts_ClearsTheSlot;
+    { Prop.Free() in a method, Prop a property or static property reading a
+      field straight, clears that field.  An owning field was left naming
+      the freed object, a non-owning one released its owner's object, and in
+      a static method it was "Undeclared variable". }
+    procedure TestRun_FreeOnBareProperty_ClearsItsField;
+    { A field of the class hides a global of its name in @W.Run as in
+      W.Run(), whichever of the two is [Weak] (it bound the global, or
+      failed with "Undeclared identifier ''"). }
+    procedure TestRun_MethodPointer_FieldHidesGlobal;
+    { Prop := V in a method writes the property's field, also when a local
+      shares that field's name (the local was written). }
+    procedure TestRun_PropertyWrite_PastLocalNamedLikeItsField;
     { Weak references in bulk cost time in proportion to their number: many
       slots on one target (a tree's children naming their parent) and many
       targets.  Unregistering a slot scanned its target's whole slot list,
@@ -198,6 +226,8 @@ type
       Also: an instance being destroyed is not destroyed again by a
       retain/release pair made through an [Unretained] back-pointer. }
     procedure TestRun_MethodReceiver_HeldForTheCall;
+    procedure TestRun_StoreBeforeRelease_DestructorSeesNewValue;
+    procedure TestRun_StoreBeforeRelease_ClosureTargets;
     { The same for an interface receiver, a method pointer's receiver, a
       getter's receiver and a closure's environment (a handler that clears
       the field it is stored in). }
@@ -1534,6 +1564,488 @@ begin
   AssertLeakFreeOnAll(Src, '7');
 end;
 
+procedure TE2EArcTests.TestRun_ForIn_NonOwningLoopVariable;
+const
+  Src = '''
+    program ForInNonOwning;
+    uses Generics.Collections;
+    type
+      INamed = interface
+        function Id(): Int;
+      end;
+      TT = class(TObject, INamed)
+        N: Int;
+        constructor Create(AN: Int);
+        destructor Destroy; override;
+        function Id(): Int;
+      end;
+      TWalk<T> = class
+        function Sum(L: TList<TT>): Int;
+      end;
+    var
+      Dtors: Int;
+      [Weak] GW: TT;
+    constructor TT.Create(AN: Int);
+    begin N := AN end;
+    destructor TT.Destroy;
+    begin Dtors := Dtors + 1; inherited Destroy() end;
+    function TT.Id(): Int;
+    begin Result := N end;
+    function TWalk<T>.Sum(L: TList<TT>): Int;
+    var [Weak] W: TT;
+    begin
+      Result := 0;
+      for W in L do
+        Result := Result + W.N
+    end;
+    procedure OpenArr(const A: array of TT);
+    var
+      [Weak] W: TT;
+      [Unretained] U: TT;
+      S: Int;
+    begin
+      S := 0;
+      for W in A do S := S + W.N;
+      for U in A do S := S + U.N;
+      WriteLn('open ', S)
+    end;
+    function Find(L: TList<TT>; AN: Int): TT;
+    var [Weak] W: TT;
+    begin
+      Result := nil;
+      for W in L do
+        if W.N = AN then
+          Exit(W)
+    end;
+    procedure Nested(L: TList<TT>);
+    var
+      [Weak] W: TT;
+      S: Int;
+      procedure Go();
+      begin
+        for W in L do S := S + W.N
+      end;
+    begin
+      S := 0;
+      Go();
+      WriteLn('nested ', S, ' ', W = L[1])
+    end;
+    procedure Run();
+    var
+      D: array of TT;
+      F: array[0..1] of TT;
+      ID: array of INamed;
+      L: TList<TT>;
+      [Weak] W: TT;
+      [Weak] V: TT;
+      [Unretained] U: TT;
+      [Weak] WI: INamed;
+      [Unretained] UI: INamed;
+      G: TWalk<Int>;
+      S: Int;
+    begin
+      SetLength(D, 2);
+      SetLength(ID, 2);
+      L := TList<TT>.Create();
+      D[0] := TT.Create(1);
+      D[1] := TT.Create(2);
+      F[0] := D[0];
+      F[1] := D[1];
+      ID[0] := D[0];
+      ID[1] := D[1];
+      L.Add(D[0]);
+      L.Add(D[1]);
+      S := 0;
+      for W in D do S := S + W.N;
+      for W in F do S := S + W.N;
+      for W in L do S := S + W.N;
+      for U in D do S := S + U.N;
+      for U in F do S := S + U.N;
+      for U in L do S := S + U.N;
+      for WI in ID do S := S + WI.Id();
+      for UI in ID do S := S + UI.Id();
+      for W in L do
+        for V in D do
+          if V = W then
+            Continue
+          else
+            S := S + V.N;
+      for W in L do
+        if W.N = 1 then
+          Break;
+      WriteLn('sum ', S, ' ', W.N);
+      OpenArr(D);
+      WriteLn('find ', Find(L, 2).N);
+      Nested(L);
+      G := TWalk<Int>.Create();
+      WriteLn('generic ', G.Sum(L));
+      for W in L do
+        WriteLn('last ', W.N);
+      ID := nil;
+      D := nil;
+      F[0] := nil;
+      F[1] := nil;
+      WriteLn('alive ', Dtors);
+      WI := nil;
+      L := nil;
+      WriteLn('dead ', Dtors, ' ', W = nil)
+    end;
+    var
+      GL: TList<TT>;
+    begin
+      Run();
+      GL := TList<TT>.Create();
+      GL.Add(TT.Create(5));
+      for GW in GL do
+        WriteLn('global ', GW.N);
+      GL := nil;
+      WriteLn('end ', Dtors, ' ', GW = nil)
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src,
+    'sum 27 1' + LE +
+    'open 6' + LE +
+    'find 2' + LE +
+    'nested 3 True' + LE +
+    'generic 3' + LE +
+    'last 1' + LE +
+    'last 2' + LE +
+    'alive 0' + LE +
+    'dead 2 True' + LE +
+    'global 5' + LE +
+    'end 3 True' + LE, 0);
+end;
+
+procedure TE2EArcTests.TestRun_FreeThroughNonOwningProperty_ClearsOnly;
+const
+  Src = '''
+    program FreeProp;
+    type
+      TT = class
+        N: Int;
+        destructor Destroy; override;
+      end;
+      THolder = class
+      strict private
+        [Weak] FW: TT;
+        [Unretained] FU: TT;
+        procedure SetVia(V: TT);
+      public
+        procedure Put(V: TT);
+        procedure DropOwn();
+        property W: TT read FW write FW;
+        property U: TT read FU write FU;
+        property RO: TT read FW;
+        property Via: TT read FW write SetVia;
+      end;
+      TSub = class(THolder)
+        procedure DropInherited();
+      end;
+    var
+      Dtors: Int;
+    destructor TT.Destroy;
+    begin Dtors := Dtors + 1; inherited Destroy() end;
+    procedure THolder.SetVia(V: TT);
+    begin WriteLn('setter'); FW := V end;
+    procedure THolder.Put(V: TT);
+    begin FW := V; FU := V end;
+    procedure THolder.DropOwn();
+    var FW: TT;
+    begin
+      FW := Self.FW;
+      W.Free();
+      U.Free();
+      WriteLn('own ', W = nil, ' ', U = nil, ' ', FW <> nil);
+    end;
+    procedure TSub.DropInherited();
+    begin
+      RO.Free();
+      U.Free();
+      WriteLn('inherited ', W = nil, ' ', U = nil)
+    end;
+    procedure Run();
+    var S: TT; H: TSub;
+    begin
+      S := TT.Create();
+      S.N := 7;
+      H := TSub.Create();
+      H.Put(S);
+      H.DropOwn();
+      H.Put(S);
+      H.DropInherited();
+      H.Put(S);
+      H.RO.Free();
+      WriteLn('read-only ', H.RO = nil);
+      H.Put(S);
+      H.Via.Free();
+      WriteLn('via ', H.Via = nil);
+      H.Put(S);
+      H.W.Free();
+      H.U.Free();
+      WriteLn('other ', H.W = nil, ' ', H.U = nil);
+      WriteLn('alive ', Dtors, ' ', S.N)
+    end;
+    begin
+      Run();
+      WriteLn('done ', Dtors)
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src,
+    'own True True True' + LE +
+    'inherited True True' + LE +
+    'read-only True' + LE +
+    'via True' + LE +
+    'other True True' + LE +
+    'alive 0 7' + LE +
+    'done 1' + LE, 0);
+end;
+
+procedure TE2EArcTests.TestRun_FreeThroughCasts_ClearsTheSlot;
+const
+  Src = '''
+    program FreeCasts;
+    type
+      TT = class
+        N: Int;
+        destructor Destroy; override;
+      end;
+      THolder = class
+        [Weak] FW: TT;
+        [Unretained] FU: TT;
+        FS: TT;
+        static var [Weak] SW: TT;
+        property W: TT read FW;
+        property U: TT read FU;
+      end;
+    var
+      Dtors: Int;
+    destructor TT.Destroy;
+    begin Dtors := Dtors + 1; inherited Destroy() end;
+    procedure Run();
+    var
+      S, O: TT;
+      H: THolder;
+      [Weak] W: TT;
+      [Unretained] U: TT;
+    begin
+      S := TT.Create();
+      S.N := 7;
+      H := THolder.Create();
+      W := S;
+      U := S;
+      TObject(TObject(W)).Free();
+      (TObject(U) as TT).Free();
+      WriteLn('vars ', W = nil, ' ', U = nil);
+      H.FW := S;
+      H.FU := S;
+      (H.FW as TObject).Free();
+      TObject(H.FU as TObject).Free();
+      WriteLn('fields ', H.FW = nil, ' ', H.FU = nil);
+      H.FW := S;
+      H.FU := S;
+      TObject(H.W).Free();
+      (H.U as TObject).Free();
+      WriteLn('props ', H.W = nil, ' ', H.U = nil);
+      THolder.SW := S;
+      (THolder.SW as TObject).Free();
+      WriteLn('static ', THolder.SW = nil);
+      WriteLn('alive ', Dtors, ' ', S.N);
+      O := TT.Create();
+      TObject(TObject(O)).Free();
+      WriteLn('owned ', O = nil, ' ', Dtors);
+      H.FS := TT.Create();
+      TObject(H.FS as TObject).Free();
+      WriteLn('owned field ', H.FS = nil, ' ', Dtors)
+    end;
+    begin
+      Run();
+      WriteLn('done ', Dtors)
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src,
+    'vars True True' + LE +
+    'fields True True' + LE +
+    'props True True' + LE +
+    'static True' + LE +
+    'alive 0 7' + LE +
+    'owned True 1' + LE +
+    'owned field True 2' + LE +
+    'done 3' + LE, 0);
+end;
+
+procedure TE2EArcTests.TestRun_FreeOnBareProperty_ClearsItsField;
+const
+  Src = '''
+    program FreeBareProp;
+    type
+      TT = class
+        destructor Destroy; override;
+      end;
+      TBase = class
+      strict private
+        FS: TT;
+        static var [Weak] SW: TT;
+        static var SS: TT;
+      public
+        property S: TT read FS write FS;
+        static property W: TT read SW;
+        static property G: TT read SS write SS;
+        static procedure Put(V: TT);
+        static procedure DropStatic();
+        procedure Drop();
+      end;
+      TSub = class(TBase)
+        procedure DropInherited();
+      end;
+    var
+      Dtors: Int;
+    destructor TT.Destroy;
+    begin Dtors := Dtors + 1; inherited Destroy() end;
+    static procedure TBase.Put(V: TT);
+    begin SW := V end;
+    static procedure TBase.DropStatic();
+    begin
+      W.Free();
+      G.Free();
+      WriteLn('static ', W = nil, ' ', G = nil, ' ', Dtors)
+    end;
+    procedure TBase.Drop();
+    begin
+      S.Free();
+      W.Free();
+      WriteLn('own ', S = nil, ' ', W = nil, ' ', Dtors)
+    end;
+    procedure TSub.DropInherited();
+    begin
+      TObject(S).Free();
+      W.Free();
+      WriteLn('inherited ', S = nil, ' ', W = nil, ' ', Dtors)
+    end;
+    procedure Run();
+    var O: TT; H: TSub;
+    begin
+      O := TT.Create();
+      H := TSub.Create();
+      TBase.Put(O);
+      H.S := TT.Create();
+      H.Drop();
+      TBase.Put(O);
+      H.S := TT.Create();
+      H.DropInherited();
+      TBase.Put(O);
+      TBase.G := TT.Create();
+      TBase.DropStatic()
+    end;
+    begin
+      Run();
+      WriteLn('done ', Dtors)
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src,
+    'own True True 1' + LE +
+    'inherited True True 2' + LE +
+    'static True True 3' + LE +
+    'done 4' + LE, 0);
+end;
+
+procedure TE2EArcTests.TestRun_MethodPointer_FieldHidesGlobal;
+const
+  Src = '''
+    program AddrHidden;
+    type
+      TT = class
+        N: Int;
+        constructor Create(AN: Int);
+        procedure Show();
+      end;
+      TProc = procedure of object;
+      TC = class
+        W: TT;
+        S: TT;
+        [Weak] F: TT;
+        procedure Run();
+      end;
+    var
+      [Weak] W: TT;
+      S: TT;
+      F: TT;
+    constructor TT.Create(AN: Int);
+    begin N := AN end;
+    procedure TT.Show();
+    begin WriteLn(N) end;
+    procedure TC.Run();
+    var M: TProc;
+    begin
+      M := @W.Show;
+      M();
+      M := @S.Show;
+      M();
+      M := @F.Show;
+      M()
+    end;
+    procedure Go();
+    var G, O: TT; C: TC; M: TProc;
+    begin
+      G := TT.Create(1);
+      O := TT.Create(2);
+      W := G;
+      S := G;
+      F := G;
+      C := TC.Create();
+      C.W := O;
+      C.S := O;
+      C.F := O;
+      C.Run();
+      M := @W.Show;
+      M()
+    end;
+    begin
+      Go()
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src, '2' + LE + '2' + LE + '2' + LE + '1' + LE, 0);
+end;
+
+procedure TE2EArcTests.TestRun_PropertyWrite_PastLocalNamedLikeItsField;
+const
+  Src = '''
+    program PropPastLocal;
+    type
+      TC = class
+        FN: Int;
+        FS: string;
+        property N: Int read FN write FN;
+        property S: string read FS write FS;
+        procedure Run();
+      end;
+    procedure TC.Run();
+    var FN: Int; FS: string;
+    begin
+      FN := 1;
+      FS := 'local';
+      N := 2;
+      S := 'field';
+      WriteLn(FN, ' ', FS, ' ', Self.FN, ' ', Self.FS)
+    end;
+    begin
+      TC.Create().Run()
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src, '1 local 2 field' + LE, 0);
+end;
+
 procedure TE2EArcTests.TestRun_WeakRefs_InBulk_ScaleLinearly;
 const
   Src = '''
@@ -2513,6 +3025,185 @@ begin
   if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
   AssertRunsOnAll(Src, 'freed 1' + LineEnding + 'freed 2' + LineEnding +
     'freed 3' + LineEnding + 'end' + LineEnding, 0);
+end;
+
+{ BUG-20261217-arc-store-releases-before-store: an assignment stores the
+  new value before it releases the old one, so the old instance's
+  destructor finds the new value (or nil) in the target, never the
+  instance being destroyed.  One case per store shape whose codegen
+  differs: global, field, implicit-Self field, static and dynamic element,
+  interface element, pointer target, var parameter, record field, and a
+  record returned by a call into a global, a field and an element. }
+procedure TE2EArcTests.TestRun_StoreBeforeRelease_DestructorSeesNewValue;
+const
+  Src = '''
+    program P;
+    type
+      IFoo = interface function Num: Int; end;
+      TA = class(TObject, IFoo)
+        Id: Int;
+        constructor Create(AId: Int);
+        destructor Destroy; override;
+        function Num: Int;
+      end;
+      TRec = record A: TA; S: string; end;
+      THold = class
+        F: TA;
+        R: TRec;
+        procedure SetF(X: TA);
+      end;
+    var
+      Look: function: Int;
+      G: TA;
+      H: THold;
+      GS: array[0..1] of TA;
+      GD: array of TA;
+      GI: array of IFoo;
+      PA: ^TA;
+      GR: TRec;
+      GRA: array[0..1] of TRec;
+    function IdOf(X: TA): Int;
+    begin
+      if X = nil then Result := 0 else Result := X.Id;
+    end;
+    constructor TA.Create(AId: Int); begin Id := AId end;
+    destructor TA.Destroy;
+    begin
+      if (Id = 1) and Assigned(Look) then WriteLn(' sees ', Look());
+      inherited Destroy();
+    end;
+    function TA.Num: Int; begin Result := Id end;
+    procedure THold.SetF(X: TA); begin F := X end;
+    function MkRec(I: Int): TRec;
+    begin
+      Result.A := TA.Create(I);
+      Result.S := 'r';
+    end;
+    procedure Assign2(var X: TA); begin X := TA.Create(2) end;
+    function LG: Int; begin Result := IdOf(G) end;
+    function LF: Int; begin Result := IdOf(H.F) end;
+    function LS: Int; begin Result := IdOf(GS[1]) end;
+    function LD: Int; begin Result := IdOf(GD[1]) end;
+    function LI: Int; begin if GI[0] = nil then Result := 0 else Result := GI[0].Num() end;
+    function LR: Int; begin Result := IdOf(GR.A) end;
+    function LHR: Int; begin Result := IdOf(H.R.A) end;
+    function LRA: Int; begin Result := IdOf(GRA[1].A) end;
+    begin
+      H := THold.Create();
+      SetLength(GD, 2);
+      SetLength(GI, 1);
+      G := TA.Create(1); Look := @LG; Write('global'); G := TA.Create(2); Look := nil;
+      G := TA.Create(1); Look := @LG; Write('global nil'); G := nil; Look := nil;
+      H.F := TA.Create(1); Look := @LF; Write('field'); H.F := TA.Create(2); Look := nil;
+      H.F := TA.Create(1); Look := @LF; Write('self field'); H.SetF(TA.Create(2)); Look := nil;
+      GS[1] := TA.Create(1); Look := @LS; Write('static element'); GS[1] := TA.Create(2); Look := nil;
+      GD[1] := TA.Create(1); Look := @LD; Write('dynamic element'); GD[1] := TA.Create(2); Look := nil;
+      GI[0] := TA.Create(1); Look := @LI; Write('interface element'); GI[0] := TA.Create(2); Look := nil;
+      PA := @G; G := TA.Create(1); Look := @LG; Write('pointer'); PA^ := TA.Create(2); Look := nil;
+      G := TA.Create(1); Look := @LG; Write('var param'); Assign2(G); Look := nil;
+      GR.A := TA.Create(1); Look := @LR; Write('record field'); GR.A := TA.Create(2); Look := nil;
+      GR := MkRec(1); Look := @LR; Write('record call'); GR := MkRec(2); Look := nil;
+      H.R := MkRec(1); Look := @LHR; Write('field record call'); H.R := MkRec(2); Look := nil;
+      GRA[1] := MkRec(1); Look := @LRA; Write('element record call'); GRA[1] := MkRec(2); Look := nil;
+      WriteLn('end');
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src,
+    'global sees 2' + LineEnding +
+    'global nil sees 0' + LineEnding +
+    'field sees 2' + LineEnding +
+    'self field sees 2' + LineEnding +
+    'static element sees 2' + LineEnding +
+    'dynamic element sees 2' + LineEnding +
+    'interface element sees 2' + LineEnding +
+    'pointer sees 2' + LineEnding +
+    'var param sees 2' + LineEnding +
+    'record field sees 2' + LineEnding +
+    'record call sees 2' + LineEnding +
+    'field record call sees 2' + LineEnding +
+    'element record call sees 2' + LineEnding +
+    'end' + LineEnding, 0);
+end;
+
+{ As TestRun_StoreBeforeRelease_DestructorSeesNewValue, for 'reference to'
+  targets: the old closure's Env is released after the new pair is in, so
+  the destructor of an instance it captured finds the new closure in the
+  target.  A field assigned a closure call result had its old Env
+  overwritten and leaked on x86-64, and arm64 released the old Env of an
+  array-field element before storing the new pair. }
+procedure TE2EArcTests.TestRun_StoreBeforeRelease_ClosureTargets;
+const
+  Src = '''
+    program P;
+    type
+      TF = reference to function: Int;
+      TA = class
+        Id: Int;
+        constructor Create(AId: Int);
+        destructor Destroy; override;
+      end;
+      TObj = class
+        C: array[0..1] of TF;
+        F: TF;
+        procedure SetF(X: TF);
+      end;
+    var
+      Look: function: Int;
+      GC: array[0..1] of TF;
+      GD: array of TF;
+      G, K: TF;
+      O: TObj;
+    constructor TA.Create(AId: Int); begin Id := AId end;
+    destructor TA.Destroy;
+    begin
+      if (Id = 1) and Assigned(Look) then WriteLn(' sees ', Look());
+      inherited Destroy();
+    end;
+    procedure TObj.SetF(X: TF); begin F := X end;
+    function Mk(I: Int): TF;
+    var A: TA;
+    begin
+      A := TA.Create(I);
+      Result := function: Int begin Result := A.Id end;
+    end;
+    function Call(const F: TF): Int;
+    begin
+      if F = nil then Result := 0 else Result := F();
+    end;
+    function LC: Int; begin Result := Call(GC[1]) end;
+    function LD: Int; begin Result := Call(GD[1]) end;
+    function LG: Int; begin Result := Call(G) end;
+    function LOC: Int; begin Result := Call(O.C[1]) end;
+    function LOF: Int; begin Result := Call(O.F) end;
+    begin
+      O := TObj.Create();
+      SetLength(GD, 2);
+      GC[1] := Mk(1); Look := @LC; Write('static element'); GC[1] := Mk(2); Look := nil;
+      GD[1] := Mk(1); Look := @LD; Write('dynamic element'); GD[1] := Mk(2); Look := nil;
+      G := Mk(1); Look := @LG; Write('global'); G := Mk(2); Look := nil;
+      G := Mk(1); Look := @LG; Write('global nil'); G := nil; Look := nil;
+      O.C[1] := Mk(1); Look := @LOC; Write('field element'); O.C[1] := Mk(2); Look := nil;
+      O.F := Mk(1); Look := @LOF; Write('field call'); O.F := Mk(2); Look := nil;
+      O.F := Mk(1); K := Mk(2); Look := @LOF; Write('field var'); O.F := K; Look := nil;
+      O.F := Mk(1); Look := @LOF; Write('self field'); O.SetF(Mk(2)); Look := nil;
+      K := nil;
+      WriteLn('end');
+    end.
+    ''';
+begin
+  if not ToolchainAvailable() then begin Ignore('toolchain unavailable'); Exit; end;
+  AssertRunsOnAll(Src,
+    'static element sees 2' + LineEnding +
+    'dynamic element sees 2' + LineEnding +
+    'global sees 2' + LineEnding +
+    'global nil sees 0' + LineEnding +
+    'field element sees 2' + LineEnding +
+    'field call sees 2' + LineEnding +
+    'field var sees 2' + LineEnding +
+    'self field sees 2' + LineEnding +
+    'end' + LineEnding, 0);
 end;
 
 procedure TE2EArcTests.TestRun_MethodReceiver_HeldForTheCall;

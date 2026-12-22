@@ -55,9 +55,13 @@ uses
 
 const
   IFACE_MAGIC   = 'BLAISE-IFACE';
-  IFACE_VERSION = 46; { v46: merge win64-opt (ExternalLib, IsAbstract) with
-                          upstream v45 (weak box ABI, IsWeak/IsUnretained VAR,
-                          large set constants, enum array index spelling).
+  IFACE_VERSION = 47; { v47: win64-opt ExternalLib + DOCS over upstream v46
+                          (distinct from upstream v46 which has no ExternalLib).
+                        v46: a method sig carries IsAbstract after
+                          IsOverride, so an importer marks the vtable slot
+                          abstract instead of naming a symbol no object
+                          defines (BUG-20261221-cached-abstract-slot-loses-
+                          abstract).
                         v45: the same format; a [Weak] slot holds a counted
                           weak box, not the object's address, so objects
                           compiled before cannot be linked with those
@@ -762,6 +766,7 @@ begin
     EncodeQualRefParts(AR.ReturnType.UnitName, AR.ReturnType.TypeName) +
     EncodeBool (AR.IsVirtual) +
     EncodeBool (AR.IsOverride) +
+    { v46: abstract flag }
     EncodeBool (AR.IsAbstract) +
     EncodeLpstr(AR.ResolvedEmitName) +
     EncodeLpstr(IntToStr(AR.VTableSlot)) +

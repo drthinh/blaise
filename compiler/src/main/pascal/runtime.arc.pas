@@ -326,11 +326,15 @@ begin
   LTUnlock();
 end;
 
-procedure LTDelete(Key: Pointer);
+{ Unregister Key; the result is the name it was registered with (a class
+  name's string data, or a tag), nil when Key was not tracked. }
+function LTTake(Key: Pointer): Pointer;
 var
   Idx, Step: Int;
   Slot: ^Pointer;
+  NameSlot: ^Pointer;
 begin
+  Result := nil;
   LTLock();
   Idx := LTHash(Key);
   Step := 0;
@@ -340,6 +344,8 @@ begin
     if Slot^ = nil then begin LTUnlock(); Exit; end;
     if Slot^ = Key then
     begin
+      NameSlot := Pointer(Pointer(Slot) + 8);
+      Result := NameSlot^;
       Slot^ := GLTTombstone;
       Dec(GLTCount);
       LTUnlock();
@@ -349,6 +355,11 @@ begin
     Inc(Step);
   end;
   LTUnlock();
+end;
+
+procedure LTDelete(Key: Pointer);
+begin
+  LTTake(Key);
 end;
 
 procedure WriteStr(Msg: Pointer; Len: Int);
@@ -572,6 +583,33 @@ begin
   Result := Pointer(Base + CLASS_HDR);
 end;
 
+{ The instance at UserPtr was destroyed, but its count no longer reads
+  CLASS_DYING, where it was parked for the destruction.  Above it, a
+  reference taken during the destruction (Self stored in a global or a
+  field, or captured by a closure kept for later) was never dropped, and
+  would dangle once the block is freed.  Below it, the instance was
+  released more often than retained while it was being destroyed: a
+  reference that did not own it was dropped as if it did.  A program
+  error, not memory damage -- nothing is freed yet -- so it is a runtime
+  error, which is also where the debugger stops, with the releasing call
+  on the stack.  The class is named when the --debug leak tracker
+  registered it: nothing else is safe to read, as a closure environment
+  shares this path and has no vtable. }
+procedure DestructorCountMismatch(ClassName: Pointer; Count: Int);
+var
+  What: string;
+begin
+  if ClassName <> nil then
+    What := string(PChar(ClassName))
+  else
+    What := 'an instance';
+  if Count > CLASS_DYING then
+    _RuntimeError(204, 'a reference to ' + What + ' outlived its destructor')
+  else
+    _RuntimeError(204, What + ' was released during its destructor ' +
+      'by a reference that did not own it');
+end;
+
 procedure _ClassRelease(UserPtr: Pointer);
 var
   Base: PChar;
@@ -579,6 +617,7 @@ var
   OldRC, NewRC, Seen: Int32;
   CleanupSlot: PPointer;
   Cleanup: TFieldCleanupProc;
+  ClassName: Pointer;
 begin
   if UserPtr = nil then Exit;
   Base := PChar(UserPtr) - CLASS_HDR;
@@ -620,8 +659,9 @@ begin
   {$ENDIF}
   if OldRC = 1 then
   begin
+    ClassName := nil;
     if GLTEnabled then
-      LTDelete(UserPtr);
+      ClassName := LTTake(UserPtr);
     _WeakZeroSlots(UserPtr);
     CleanupSlot := PPointer(Base + 8);
     if CleanupSlot^ <> nil then
@@ -629,6 +669,15 @@ begin
       Cleanup := TFieldCleanupProc(CleanupSlot^);
       Cleanup(UserPtr);
     end;
+    { Every retain made while the instance was being destroyed must have
+      been released by now, and nothing else: a count above CLASS_DYING
+      is a reference that would dangle, one below it a release without a
+      matching retain.  An assignment stores its new value before it
+      releases the old one, so a destructor that clears the variable
+      being released ('if G = Self then G := nil') finds the variable
+      already holding the new value, and releases nothing a second time. }
+    if PInteger(Base)^ <> CLASS_DYING then
+      DestructorCountMismatch(ClassName, PInteger(Base)^);
     _BlaiseFreeMem(Pointer(Base));
   end;
 end;
